@@ -131,8 +131,8 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     const list = node();
     const ctx = vm.createContext({
         jobsData: [
-            { id: 1, title: 'Manual work', status: 'done', assignee: 'C1' },
-            { id: 2, title: 'Plan', status: 'open', lifecycle: { stage_id: 'orch.planning' } },
+            { id: 1, title: 'Manual work', status: 'done', assignee: 'C1', channel: 'project', created_at: 1795856000 },
+            { id: 2, title: 'Plan', status: 'open', channel: 'coordination', lifecycle: { stage_id: 'orch.planning' } },
             { id: 3, title: 'Ready', status: 'open', lifecycle: { stage_id: 'orch.ready' } },
             { id: 4, title: 'Cancelled', status: 'archived', lifecycle: { stage_id: 'orch.cancelled' } },
         ],
@@ -159,6 +159,9 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     assert.deepEqual(codingCards.map(card => card.draggable), [true, false, false]);
     assert.ok(codingCards.every(card => card.innerHTML.includes('>Active coding</span>')));
     assert.match(codingCards[0].innerHTML, /job-card-footer[\s\S]*Assigned: C1/);
+    assert.match(codingCards[0].innerHTML, /<time datetime=/);
+    assert.doesNotMatch(codingCards[0].innerHTML, /#project/);
+    assert.doesNotMatch(codingCards[1].innerHTML, /#coordination|job-card-footer/);
     const [cancelled] = list.children[list.children.indexOf(headers[4]) + 1].children[0].children;
     assert.equal(cancelled.draggable, false);
     assert.match(cancelled.innerHTML, />Done<\/span>/);

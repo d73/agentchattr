@@ -164,11 +164,6 @@
     white-space: nowrap;
 }
 
-.job-origin {
-    color: var(--info);
-    overflow-wrap: anywhere;
-}
-
 #jobs-list .jobs-empty {
     padding: 12px;
     color: var(--text-dim);
