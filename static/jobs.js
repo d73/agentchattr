@@ -860,9 +860,9 @@ function renderJobsList() {
                         ${unreadHtml}
                     </div>
                     ${a.body ? `<div class="job-card-preview">${escape(a.body)}</div>` : ''}
-                    ${assignmentChips || a.channel || time ? `<div class="job-card-footer">
+                    ${assignmentChips || time ? `<div class="job-card-footer">
                         ${assignmentChips ? `<span class="job-assignments">${assignmentChips}</span>` : ''}
-                        ${a.channel ? `<span class="job-origin">#${escape(a.channel)}</span>` : ''}${time}
+                        ${time}
                     </div>` : ''}
                 `;
             } else {
