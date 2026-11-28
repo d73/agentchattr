@@ -49,10 +49,65 @@ test('the Job list uses canonical lifecycle stages when the coordinator is offli
     update([{ id: 7, uid: 'different-job', stage: 'awaiting_approval', attention: true }]);
     assert.deepEqual({ ...ctx.jobPresentation(job) }, { filter: 'active_coding', workflow: true, attention: false });
     update([{ id: 7, uid: 'job-abc', stage: 'awaiting_approval', attention: true }]);
-    assert.deepEqual({ ...ctx.jobPresentation(job) }, { filter: 'active_coding', workflow: true, attention: true });
+    assert.deepEqual({ ...ctx.jobPresentation(job) }, {
+        filter: 'active_coding', workflow: true, attention: true, assignments: null,
+    });
     update([]);
     assert.deepEqual({ ...ctx.jobPresentation(job) }, { filter: 'active_coding', workflow: true, attention: false });
     assert.deepEqual({ ...ctx.jobPresentation({ status: 'open' }) }, { filter: 'scoping', workflow: false, attention: false });
+});
+
+test('Job cards distinguish current assignments, known-empty rows, and unavailable snapshots', () => {
+    let renders = 0;
+    const ctx = vm.createContext({
+        jobPresentations: new Map(), renderJobsList() { renders++; },
+        document: { querySelector: () => null },
+        window: {
+            agentConfig: { codex: { label: 'Codex' } },
+            escapeHtml: value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
+        },
+    });
+    vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers'), ctx);
+    const update = ctx.registerJobPresentation('orch', { 'orch.coding': 'Coding', 'orch.done': 'Done' });
+    const job = { uid: 'current', id: 7, status: 'done', assignee: 'orch', lifecycle: {
+        managed_by: 'orch', stage_id: 'orch.coding',
+    } };
+    const row = { id: 7, uid: 'current', stage: 'orch.coding' };
+    const workers = [
+        { name: 'C3', role: 'code', task: 'recovery-identity', state: 'busy' },
+        { name: 'Claude', role: 'review', task: 'review "recovery"', state: 'reserved' },
+        { name: '<C4>', role: 'spec-review', task: 'recovery-spec', state: 'busy' },
+    ];
+    const chips = (card = job) => ctx.jobAssignmentChips(card, ctx.jobPresentation(card));
+    const online = { kind: 'workflow-coordinator', pluginId: 'orch', online: true };
+    assert.match(chips({ status: 'open', assignee: 'codex' }), /Assigned: Codex/);
+    assert.match(chips({ status: 'open' }), /Waiting for worker/);
+    assert.equal(chips(), '');
+    update([{ ...row, uid: 'old', assignments: workers }], online);
+    assert.equal(chips(), '');
+
+    update([{ ...row, assignments: workers }], online);
+    const withWorkers = chips();
+    assert.match(withWorkers, /C3 · Coding · recovery-identity · In progress/);
+    assert.match(withWorkers, /Review: Claude/);
+    assert.match(withWorkers, /review &quot;recovery&quot; · Assigned/);
+    assert.match(withWorkers, /&lt;C4&gt; · Spec review · recovery-spec · In progress/);
+    assert.match(withWorkers, />\+1<\/span>/);
+    assert.equal((withWorkers.match(/job-assignment-dot/g) || []).length, 1);
+    assert.equal(chips({ ...job, status: 'archived' }), '');
+
+    const rendered = renders;
+    update([{ ...row, assignments: workers.map(worker => ({ ...worker })) }], online);
+    assert.equal(renders, rendered);
+    update([{ ...row, assignments: workers.slice(1) }], online);
+    assert.equal(renders, rendered + 1);
+    assert.doesNotMatch(chips(), /C3/);
+    update([{ ...row, assignments: workers }], { ...online, online: false });
+    assert.equal(chips(), '');
+    update([{ ...row, assignments: [] }], online);
+    assert.match(chips(), /Waiting for worker/);
+    update([{ ...row, assignments: null }], online);
+    assert.equal(chips(), '');
 });
 
 test('status pills select across manual and Orch Jobs while preserving reorder restrictions', () => {
@@ -76,7 +131,7 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     const list = node();
     const ctx = vm.createContext({
         jobsData: [
-            { id: 1, title: 'Manual work', status: 'done' },
+            { id: 1, title: 'Manual work', status: 'done', assignee: 'C1' },
             { id: 2, title: 'Plan', status: 'open', lifecycle: { stage_id: 'orch.planning' } },
             { id: 3, title: 'Ready', status: 'open', lifecycle: { stage_id: 'orch.ready' } },
             { id: 4, title: 'Cancelled', status: 'archived', lifecycle: { stage_id: 'orch.cancelled' } },
@@ -103,6 +158,7 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     const codingCards = list.children[list.children.indexOf(headers[2]) + 1].children[0].children;
     assert.deepEqual(codingCards.map(card => card.draggable), [true, false, false]);
     assert.ok(codingCards.every(card => card.innerHTML.includes('>Active coding</span>')));
+    assert.match(codingCards[0].innerHTML, /job-card-footer[\s\S]*Assigned: C1/);
     const [cancelled] = list.children[list.children.indexOf(headers[4]) + 1].children[0].children;
     assert.equal(cancelled.draggable, false);
     assert.match(cancelled.innerHTML, />Done<\/span>/);

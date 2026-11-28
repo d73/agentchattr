@@ -111,11 +111,51 @@
 
 .job-card-footer {
     display: flex;
-    justify-content: space-between;
     align-items: baseline;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 5px;
 }
+
+.job-assignments {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.job-assignment {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 7px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-full);
+    color: var(--text-muted);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
+    overflow-wrap: anywhere;
+}
+
+.job-assignment-worker:has(.job-assignment-dot) { --assignment-color: var(--success); }
+.job-assignment-review { --assignment-color: var(--warning); }
+.job-assignment-manual { --assignment-color: var(--info); }
+
+.job-assignment:is(.job-assignment-review, .job-assignment-manual, :has(.job-assignment-dot)) {
+    color: var(--assignment-color);
+    background: color-mix(in srgb, var(--assignment-color) 12%, transparent);
+    border-color: color-mix(in srgb, var(--assignment-color) 38%, transparent);
+}
+
+.job-assignment-dot {
+    flex: 0 0 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
+.job-assignment-waiting { border-style: dashed; }
 
 .job-card-footer time {
     margin-inline-start: auto;
