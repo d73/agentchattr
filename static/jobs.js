@@ -66,6 +66,9 @@ const proposalWriterOptions = [
     ['claude', 'Claude'],
     ['codex', 'Codex'],
 ];
+const jobAssignmentRoles = new Map([
+    ['code', 'Coding'], ['review', 'Review'], ['spec', 'Spec'], ['spec-review', 'Spec review'],
+]);
 
 function registerJobPresentation(id, stages) {
     const presentation = { stages: new Map(Object.entries(stages)), rows: new Map() };
@@ -77,10 +80,21 @@ function registerJobPresentation(id, stages) {
             const picker = document.querySelector('#convert-job-modal .convert-job-agent');
             if (picker) updateOrchWriterAvailability(picker);
         }
-        const next = new Map(rows.map(row => [row.id, row]));
-        if (next.size === presentation.rows.size && [...next].every(([id, row]) => {
-            const prior = presentation.rows.get(id);
-            return prior?.stage === row.stage && prior?.attention === row.attention && prior?.uid === row.uid;
+        const next = new Map(rows.filter(row => row.uid).map(row => {
+            const assignments = row.assignments;
+            const current = presentation.orchOnline !== false && Array.isArray(assignments)
+                && assignments.every(assignment => typeof assignment?.name === 'string' && assignment.name.trim()
+                    && typeof assignment.task === 'string' && jobAssignmentRoles.has(assignment.role)
+                    && ['reserved', 'busy'].includes(assignment.state));
+            return [row.uid, {
+                stage: row.stage, attention: row.attention,
+                assignments: current ? assignments.map(({ name, role, task, state }) => ({ name, role, task, state })) : null,
+            }];
+        }));
+        if (next.size === presentation.rows.size && [...next].every(([uid, row]) => {
+            const prior = presentation.rows.get(uid);
+            return prior?.stage === row.stage && prior?.attention === row.attention
+                && JSON.stringify(prior?.assignments) === JSON.stringify(row.assignments);
         })) return;
         presentation.rows = next;
         renderJobsList();
@@ -92,10 +106,12 @@ function jobPresentation(job) {
     const pipeline = jobPipelineStages.get(stage);
     const flagged = job.lifecycle?.flags?.includes('attention') ?? false;
     for (const presentation of jobPresentations.values()) {
-        const row = presentation.rows.get(job.id);
-        if (!row || row.uid !== job.uid || !presentation.stages.has(row.stage)) continue;
+        const row = presentation.rows.get(job.uid);
+        if (!row || !presentation.stages.has(row.stage)) continue;
         const filter = pipeline ?? jobPipelineStages.get(row.stage) ?? row.stage;
-        if (jobPipelineLabels.has(filter)) return { filter, workflow: true, attention: Boolean(row.attention) || flagged };
+        if (jobPipelineLabels.has(filter)) {
+            return { filter, workflow: true, attention: Boolean(row.attention) || flagged, assignments: row.assignments };
+        }
     }
     if (jobPresentations.size && pipeline) {
         return { filter: pipeline, workflow: true, attention: flagged };
@@ -105,6 +121,37 @@ function jobPresentation(job) {
 
 function isOrchManagedJob(job) {
     return job?.lifecycle?.managed_by === 'orch';
+}
+
+function jobAssignmentChips(job, presentation) {
+    if (job.status === 'archived' || presentation.filter === 'done') return '';
+    const escape = window.escapeHtml;
+    const chip = (label, detail, kind, busy = false) => {
+        const title = escape(detail).replaceAll('"', '&quot;');
+        const dot = busy ? '<span class="job-assignment-dot" aria-hidden="true"></span>' : '';
+        return `<span class="job-assignment job-assignment-${kind}" title="${title}">${dot}${escape(label)}</span>`;
+    };
+    const waiting = () => chip('Waiting for worker', 'No worker assigned', 'waiting');
+    if (!presentation.workflow && !isOrchManagedJob(job)) {
+        const assignee = window.agentConfig?.[job.assignee]?.label || job.assignee;
+        return assignee ? chip(`Assigned: ${assignee}`, `Manually assigned to ${assignee}`, 'manual') : waiting();
+    }
+
+    const assignments = presentation.assignments;
+    if (!assignments) return '';
+    if (!assignments.length) return waiting();
+    const describe = ({ name, role, task, state }) => [
+        name, jobAssignmentRoles.get(role), task, state === 'busy' ? 'In progress' : 'Assigned',
+    ].filter(Boolean).join(' · ');
+    const visible = assignments.slice(0, 2).map(assignment => {
+        const { name, role, state } = assignment;
+        const review = role === 'review' || role === 'spec-review';
+        const label = review ? `${jobAssignmentRoles.get(role)}: ${name}` : name;
+        return chip(label, describe(assignment), review ? 'review' : 'worker', state === 'busy');
+    });
+    const extra = assignments.slice(2);
+    if (extra.length) visible.push(chip(`+${extra.length}`, extra.map(describe).join('\n'), 'more'));
+    return visible.join('');
 }
 
 function jobUsesOrchHistory(job) {
@@ -634,6 +681,8 @@ function renderJobsList() {
     const oldFilters = list.querySelector('.job-group-filters');
     const focusedFilter = oldFilters?.contains(document.activeElement)
         ? document.activeElement.dataset.filter : undefined;
+    const focused = document.activeElement;
+    const focusedJobId = focused?.matches?.('.job-card') && list.contains(focused) ? focused.dataset.id : null;
     list.innerHTML = '';
 
     // Jobs are global — show all regardless of channel
@@ -775,7 +824,9 @@ function renderJobsList() {
         for (const a of group.items) {
             const card = document.createElement('div');
             card.className = 'job-card';
-            const { attention, workflow } = presentations.get(a.id);
+            const presentation = presentations.get(a.id);
+            const { attention, workflow } = presentation;
+            const assignmentChips = jobAssignmentChips(a, presentation);
             const editableOrder = !group.readOnly && !isOrchManagedJob(a) && (!pipelineMode || !workflow);
             card.dataset.id = a.id;
             card.onclick = () => openJobConversation(a.id);
@@ -809,7 +860,8 @@ function renderJobsList() {
                         ${unreadHtml}
                     </div>
                     ${a.body ? `<div class="job-card-preview">${escape(a.body)}</div>` : ''}
-                    ${a.channel || time ? `<div class="job-card-footer">
+                    ${assignmentChips || a.channel || time ? `<div class="job-card-footer">
+                        ${assignmentChips ? `<span class="job-assignments">${assignmentChips}</span>` : ''}
                         ${a.channel ? `<span class="job-origin">#${escape(a.channel)}</span>` : ''}${time}
                     </div>` : ''}
                 `;
@@ -822,6 +874,7 @@ function renderJobsList() {
                         <span class="job-msg-count">${msgCount > 0 ? msgCount : ''}</span>
                         ${unreadHtml}
                     </div>
+                    ${assignmentChips ? `<div class="job-card-footer"><span class="job-assignments">${assignmentChips}</span></div>` : ''}
                 `;
             }
 
@@ -986,6 +1039,9 @@ function renderJobsList() {
 
         itemsContainer.appendChild(itemsInner);
         list.appendChild(itemsContainer);
+    }
+    if (focusedJobId !== null) {
+        list.querySelector(`.job-card[data-id="${focusedJobId}"]`)?.focus({ preventScroll: true });
     }
 
     // Re-insert preserved create form at top and restore focus
