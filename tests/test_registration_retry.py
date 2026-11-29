@@ -36,7 +36,7 @@ class RegistrationRetryTests(unittest.TestCase):
 
     def test_release_after_window_shutdown_and_lease_expiry(self):
         clock = [0]
-        def register(*args):
+        def register(*args, **kwargs):
             if clock[0] < 30:
                 raise wrapper.NameInUseError('in use')
             return {'name': 'c2'}
@@ -88,6 +88,29 @@ class RegistrationRetryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 wrapper._register_instance(8300, 'codex', 'c2', 'c2')
             self.assertNotIsInstance(raised.exception, wrapper.NameInUseError)
+
+    def test_startup_sends_role_but_ordinary_registration_does_not(self):
+        with patch('urllib.request.urlopen') as urlopen:
+            response = urlopen.return_value.__enter__.return_value
+            response.read.return_value = b'{"name": "codex", "role": "Worker"}'
+            wrapper._register_at_startup(8300, "codex", None, None, role="Worker")
+            self.assertEqual(json.loads(urlopen.call_args.args[0].data)["role"], "Worker")
+
+            response.read.return_value = b'{"name": "codex"}'
+            wrapper._register_instance(8300, "codex")
+            self.assertNotIn("role", json.loads(urlopen.call_args.args[0].data))
+
+    def test_older_server_releases_identity_and_reports_update_required(self):
+        with patch('urllib.request.urlopen') as urlopen:
+            response = urlopen.return_value.__enter__.return_value
+            response.read.return_value = b'{"name": "codex", "token": "fixture-token"}'
+            with self.assertRaisesRegex(RuntimeError, "startup role; update and restart"):
+                wrapper._register_instance(8300, "codex", role="Worker")
+
+            self.assertEqual(urlopen.call_count, 2)
+            release_request = urlopen.call_args.args[0]
+            self.assertTrue(release_request.full_url.endswith("/api/deregister/codex"))
+            self.assertEqual(release_request.get_header("Authorization"), "Bearer fixture-token")
 
 
 if __name__ == '__main__':
