@@ -5,10 +5,14 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from fastapi import FastAPI, WebSocketDisconnect
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
+import mcp_bridge
 from rules import RuleStore
 from store import MessageStore
 
@@ -89,6 +93,99 @@ class RuleProposalTests(unittest.TestCase):
         assert resolve(message, 'draft')['metadata']['status'] == 'drafted'
         assert rules.get(rule['id'])['status'] == 'draft'
         assert rules.activate(rule['id'])['status'] == 'active'
+
+    def browser_client(self, host="127.0.0.1"):
+        api = FastAPI()
+        api.add_api_websocket_route("/ws", app.websocket_endpoint)
+        self.stack.enter_context(patch.multiple(
+            app, session_token="browser-fixture", room_settings={"username": "Derek"},
+            _initialize_websocket=AsyncMock(),
+        ))
+        return self.stack.enter_context(TestClient(api, client=(host, 50000)))
+
+    def test_browser_creates_each_rule_once_in_its_final_state(self):
+        rules, messages = self.stores
+        on_change = Mock()
+        rules.on_change(on_change)
+        with self.browser_client().websocket_connect("/ws?token=browser-fixture") as socket:
+            for payload in (
+                {"type": "rule_propose", "text": "  Immediate  ", "initial_status": "active"},
+                {"type": "rule_propose", "text": "Explicit draft", "initial_status": "draft"},
+                {"type": "rule_propose", "text": "Default draft"},
+                {"type": "decision_propose", "decision": "Legacy draft"},
+            ):
+                socket.send_json(payload)
+            for invalid_status in (None, "pending", "", {}, []):
+                socket.send_json({"type": "rule_propose", "text": "Invalid",
+                                  "initial_status": invalid_status})
+                self.assertEqual("rule_error", socket.receive_json()["type"])
+
+        saved = RuleStore(str(self.tmp_path / "rules.json"))
+        expected = [("Immediate", "active"), ("Explicit draft", "draft"),
+                    ("Default draft", "draft"), ("Legacy draft", "draft")]
+        self.assertEqual(expected, [(rule["text"], rule["status"]) for rule in saved.list_all()])
+        self.assertEqual({"epoch": 1, "rules": ["Immediate"]}, saved.active_list())
+        self.assertEqual(saved.active_list(), rules.active_list())
+        self.assertEqual(
+            [("propose", text, status) for text, status in expected],
+            [(action, rule["text"], rule["status"]) for (action, rule), _ in on_change.call_args_list],
+        )
+        self.assertEqual([], messages.get_recent(10, channel="general"))
+
+    def test_browser_agent_proposal_keeps_pending_card_and_cannot_activate(self):
+        rules, messages = self.stores
+        with self.browser_client().websocket_connect("/ws?token=browser-fixture") as socket:
+            socket.send_json({"type": "rule_propose", "text": "Consider this", "author": "claude",
+                              "channel": "review"})
+            socket.send_json({"type": "rule_propose", "text": "Activate this", "author": "claude",
+                              "initial_status": "active"})
+            self.assertEqual("rule_error", socket.receive_json()["type"])
+        rule, = rules.list_all()
+        card, = messages.get_recent(10, channel="review")
+        self.assertEqual("pending", rule["status"])
+        self.assertEqual("rule_proposal", card["type"])
+        self.assertEqual({"rule_id": rule["id"], "text": "Consider this", "status": "pending"},
+                         card["metadata"])
+        self.assertEqual(0, rules.epoch)
+
+    def test_remote_client_cannot_reach_rule_creation_with_browser_token(self):
+        rules, _ = self.stores
+        with self.assertRaises(WebSocketDisconnect) as rejected:
+            with self.browser_client("192.0.2.20").websocket_connect("/ws?token=browser-fixture") as socket:
+                socket.receive_json()
+        self.assertEqual(4003, rejected.exception.code)
+        self.assertEqual([], rules.list_all())
+
+    def test_mcp_agent_proposal_keeps_pending_card(self):
+        rules, messages = self.stores
+        actor = {"name": "claude", "identity_id": "writer", "base": "claude"}
+        with patch.multiple(mcp_bridge, rules=rules, store=messages), patch.object(
+            mcp_bridge, "_resolve_tool_actor", return_value=("claude", actor, None),
+        ):
+            result = mcp_bridge.chat_rules("propose", "claude", rule="MCP proposal", channel="review")
+        self.assertTrue(result.startswith("Proposed rule #"), result)
+        rule, = rules.list_all()
+        card, = messages.get_recent(10, channel="review")
+        self.assertEqual("pending", rule["status"])
+        self.assertEqual("rule_proposal", card["type"])
+        self.assertEqual(rule["id"], card["metadata"]["rule_id"])
+        self.assertEqual("pending", card["metadata"]["status"])
+        self.assertEqual(0, rules.epoch)
+
+    def test_active_creation_can_retry_after_failed_save(self):
+        rules, _ = self.stores
+        on_change = Mock()
+        rules.on_change(on_change)
+        with patch.object(rules, "_save", side_effect=OSError), self.assertRaises(OSError):
+            rules.propose("Immediate", "Derek", initial_status="active")
+        self.assertEqual([], rules.list_all())
+        self.assertEqual(0, rules.epoch)
+        on_change.assert_not_called()
+
+        rule = rules.propose("Immediate", "Derek", initial_status="active")
+        self.assertEqual(1, rule["id"])
+        self.assertEqual(1, rules.epoch)
+        on_change.assert_called_once_with("propose", rule)
 
 
 if __name__ == '__main__':

@@ -1759,29 +1759,42 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             elif event.get("type") in ("decision_propose", "rule_propose"):
+                initial_status = event.get("initial_status", "draft")
+                if initial_status not in ("draft", "active"):
+                    await _send_ws_frame(websocket, json.dumps({
+                        "type": "rule_error", "error": "Initial rule status must be draft or active.",
+                    }))
+                    continue
                 text = event.get("text") or event.get("decision", "")
                 text = text.strip()
                 author = event.get("author") or event.get("owner") or room_settings.get("username", "user")
                 reason = event.get("reason", "")
                 is_human = author.lower() == room_settings.get("username", "user").lower()
-                if text:
-                    rule = rules.propose(text, author, reason)
-                    if rule:
-                        if is_human:
-                            # Human-created rules go straight to draft, no card
-                            rules.make_draft(rule["id"])
-                        else:
-                            # Agent proposals get a card in the timeline
-                            channel = event.get("channel", "general")
-                            msg = store.add(
-                                author, f"Rule proposal: {text}",
-                                msg_type="rule_proposal",
-                                channel=channel,
-                                metadata={"rule_id": rule["id"], "text": text, "status": "pending"},
-                                sender_kind="human",
-                            )
-                            # store.add() fires _on_store_message → broadcast already.
-                            # Do NOT call broadcast(msg) again here.
+                if initial_status == "active" and not is_human:
+                    await _send_ws_frame(websocket, json.dumps({
+                        "type": "rule_error", "error": "Only the room user can create an active rule.",
+                    }))
+                    continue
+                if not text:
+                    continue
+                try:
+                    rule = rules.propose(text, author, reason,
+                                         initial_status=initial_status if is_human else "pending")
+                except OSError:
+                    log.exception("Could not save new rule")
+                    await _send_ws_frame(websocket, json.dumps({
+                        "type": "rule_error", "error": "Could not save the new rule.",
+                    }))
+                    continue
+                if not is_human:
+                    # The message store callback broadcasts the proposal card.
+                    store.add(
+                        author, f"Rule proposal: {text}",
+                        msg_type="rule_proposal",
+                        channel=event.get("channel", "general"),
+                        metadata={"rule_id": rule["id"], "text": text, "status": "pending"},
+                        sender_kind="human",
+                    )
                 continue
 
             elif event.get("type") in ("decision_approve", "rule_activate"):
