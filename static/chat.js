@@ -982,6 +982,7 @@ function handleServerEvent(event) {
         updateTodoState(d.id, d.status);
     } else if (event.type === 'status') {
         updateStatus(event.data);
+        refreshRuleRoster(agentConfig, event.data);
     } else if (event.type === 'typing') {
         updateTyping(event.agent, event.active);
     } else if (event.type === 'agent_colors_saved') {
@@ -1654,6 +1655,7 @@ function applyAgentConfig(data) {
         }
     }
     if (savedMentionsChanged) persistMentions();
+    refreshRuleRoster(agentConfig);
     buildStatusPills();
     buildMentionToggles();
     buildSoundSettings();
