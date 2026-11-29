@@ -27,7 +27,7 @@ const context = vm.createContext({
     baseColors: { codex: { color: 'offline-codex' } },
     BRAND_AVATARS: { codex: 'codex-avatar', claude: 'claude-avatar' },
     USER_AVATAR: 'user-avatar',
-    buildStatusPills() {}, buildMentionToggles() {}, buildSoundSettings() {},
+    buildStatusPills() {}, buildMentionToggles() {}, buildSoundSettings() {}, refreshRuleRoster() {},
     recolorMessages() { if (context.replyingTo) context.renderReplyPreview(); }, updateJobReplyTargetUI() {},
     persistMentions() {}, syncMentionAllToggle() {}, escapeHtml: String,
 });
