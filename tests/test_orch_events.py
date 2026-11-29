@@ -12,7 +12,7 @@ import app
 import mcp_bridge
 from jobs import JobStore
 from orch_events import OrchEvents, QUEUE_LIMIT, RESET_PATH
-from run import _publish_orch_gate
+from plugin_compat import _publish_orch_gate
 from store import MessageStore
 
 

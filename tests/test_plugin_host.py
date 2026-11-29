@@ -1,15 +1,21 @@
 import asyncio
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import textwrap
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import app as chat
 from config_loader import load_config
+from jobs import JobStore
 import mcp_bridge
+from plugin_compat import prepare_plugin, reset_plugin_integration
 from plugin_host import PluginHost, Services
 
 
@@ -140,6 +146,81 @@ class PluginHostTests(unittest.TestCase):
         html = host.render_assets(PAGE)
         self.assertIn(str(host.log_path), html)
         self.assertNotIn('/plugin-assets/broken/', html)
+
+    def test_prepared_services_activate_only_after_successful_startup(self):
+        source = """
+        HOST_API_VERSION = 1
+
+        def register(host):
+            host.services.list_jobs("register")
+
+        def startup(host):
+            host.services.list_jobs("startup")
+            if host.settings.get("fail"):
+                raise RuntimeError("startup failed")
+        """
+        host = self.host()
+        ready = self.plugin("ready", source)
+        broken = self.plugin("broken", source)
+        broken["settings"]["fail"] = True
+        results = []
+
+        def prepare(settings, common_services):
+            self.assertIs(common_services, self.services)
+            steps = []
+            results.append(steps)
+            return replace(common_services, list_jobs=steps.append), lambda: steps.append("activate")
+
+        host.load({"ready": ready, "broken": broken}, self.services, prepare=prepare)
+        self.assertEqual(results, [["register", "startup", "activate"], ["register", "startup"]])
+
+    def test_legacy_bindings_follow_service_requests_regardless_of_plugin_id(self):
+        source = """
+        HOST_API_VERSION = 1
+
+        def register(host):
+            assert host.services.list_jobs() == [42]
+            assert getattr(host.services, "unrelated_service", None) is None
+            assert callable(getattr(host.services, "transition_job", None))
+            if host.settings.get("legacy"):
+                assert callable(getattr(host.services, "subscribe_orch_events", None))
+
+            def list_jobs() -> str:
+                return str(host.services.list_jobs())
+
+            host.add_mcp_tools({"list_jobs": list_jobs})
+
+        def startup(host):
+            if host.settings.get("fail"):
+                raise RuntimeError("startup failed")
+        """
+        web = FastAPI()
+        bridge = SimpleNamespace()
+        reset_plugin_integration(bridge)
+        store = Mock()
+        prepare = partial(prepare_plugin, app=web, bridge=bridge, jobs=JobStore(self.root / "jobs.json"),
+                          store=store, registry=Mock(), agents=Mock(), data_dir=self.root)
+
+        def entry(name, **settings):
+            plugin = self.plugin(name, source)
+            plugin["settings"] = {"assignee": name, "channel": "general", **settings}
+            return plugin
+
+        host = self.host()
+        host.load({"orch": entry("orch"), "broken": entry("broken", legacy=True, fail=True)},
+                  self.services, prepare=prepare)
+        self.assertEqual([name for name, _ in host.tools], ["orch_list_jobs"])
+        self.assertIsNone(bridge.orch_job_auth)
+        self.assertIsNone(bridge.orch_presence_changed)
+        self.assertFalse(hasattr(web.state, "orch_events"))
+        store.on_message.assert_not_called()
+
+        legacy_host = self.host()
+        legacy_host.load({"renamed": entry("renamed", legacy=True)}, self.services, prepare=prepare)
+        self.assertEqual([name for name, _ in legacy_host.tools], ["renamed_list_jobs"])
+        self.assertEqual(bridge.orch_job_auth, ("renamed", self.root / ".orchestrator.env"))
+        self.assertTrue(callable(bridge.orch_presence_changed))
+        store.on_message.assert_called_once_with(web.state.orch_events.message_added, committed_only=True)
 
     def test_no_plugins_leaves_html_and_transports_unchanged(self):
         empty = self.host()

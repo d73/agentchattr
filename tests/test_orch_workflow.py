@@ -17,7 +17,7 @@ from jobs import JobStore
 from orch_workflow import complete_orch_workflow, history, list_orch_workflow_actions, publish_orch_workflow
 from orch_workflow import publish_orch_history_event
 from orch_workflow import read_orch_workflow, record_reply, reply_metadata
-from run import _publish_orch_gate
+from plugin_compat import _publish_orch_gate
 from store import MessageStore
 
 

@@ -45,16 +45,6 @@ class Services:
     agent_status: Callable
     online_agents: Callable
     get_message: Callable | None = None
-    transition_job: Callable | None = None
-    publish_orch_gate: Callable | None = None
-    read_orch_gate: Callable | None = None
-    publish_orch_workflow: Callable | None = None
-    read_orch_workflow: Callable | None = None
-    activate_orch_workflow: Callable | None = None
-    list_orch_workflow_actions: Callable | None = None
-    complete_orch_workflow: Callable | None = None
-    publish_orch_history_event: Callable | None = None
-    subscribe_orch_events: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +151,8 @@ class PluginHost:
         self._log.removeHandler(self._file_handler)
         self._file_handler.close()
 
-    def load(self, entries, services, *, core_routes=(), core_tools=()):
+    def load(self, entries, services, *, prepare=None, core_routes=(), core_tools=()):
+        """Load plugins, optionally preparing services and an activation hook for each entry."""
         known_routes = {key for route in core_routes if isinstance(route, APIRoute)
                         for key in _route_keys(route)}
         known_tools = set(core_tools)
@@ -182,8 +173,6 @@ class PluginHost:
                 init = (root / "__init__.py").resolve()
                 if not init.is_relative_to(root) or not init.is_file():
                     raise RegistrationError("the configured directory needs a local __init__.py")
-                staged = PluginRegistration(plugin_id, root, entry.get("settings", {}),
-                                            self.log_path.parent, services, self._log.getChild(plugin_id))
                 phase = "import"
                 spec = spec_from_file_location(module_name, init, submodule_search_locations=[str(root)])
                 module = module_from_spec(spec)
@@ -192,6 +181,10 @@ class PluginHost:
                 phase = "registration"
                 if type(getattr(module, "HOST_API_VERSION", None)) is not int or module.HOST_API_VERSION != API_VERSION:
                     raise RegistrationError(f"the plugin must declare HOST_API_VERSION = {API_VERSION}")
+                settings = entry.get("settings", {})
+                plugin_services, activate = (services, None) if prepare is None else prepare(settings, services)
+                staged = PluginRegistration(plugin_id, root, settings, self.log_path.parent,
+                                            plugin_services, self._log.getChild(plugin_id))
                 module.register(staged)
                 registration = staged.finalize()
                 route_keys = [key for route in registration.routes for key in _route_keys(route)]
@@ -207,6 +200,8 @@ class PluginHost:
                 startup = getattr(module, "startup", None)
                 if startup is not None:
                     startup(staged)
+                if activate is not None:
+                    activate()
             except (Exception, SystemExit) as error:
                 for name in tuple(sys.modules):
                     if name == module_name or name.startswith(f"{module_name}."):
