@@ -1,4 +1,4 @@
-"""Runtime behavior uses isolated fixtures; live pattern files are syntax checked only."""
+"""Check classifier behavior with isolated fixtures and shipped patterns."""
 from pathlib import Path
 from contextlib import redirect_stdout
 from io import StringIO
@@ -188,9 +188,28 @@ A literal \* star
         self.assertIsNone(store.classify(['⣾  Calling MCP tool...'] + ['output'] * 14)[0])
 
 
-class DistributedPatternSyntaxTests(unittest.TestCase):
+class DistributedPatternTests(unittest.TestCase):
     def test_distributed_patterns_compile(self):
         self.assertEqual(validate_files(), [])
+
+    def test_trigger_echo_does_not_request_attention(self):
+        store = PatternStore('codex')
+        wrapped_channel_prompt = [
+            'use mcp to read',
+            "#general - you're mentioned, take appropriate action and respond",
+        ]
+        wrapped_job_prompt = [
+            'use mcp to read',
+            "job_id=42 - you're mentioned in a job thread, take appropriate action and respond",
+        ]
+        for screen in (['use mcp to read'], wrapped_channel_prompt, wrapped_job_prompt):
+            with self.subTest(screen=screen):
+                self.assertIsNone(store.classify(screen)[0])
+
+        for wrapped_prompt in (wrapped_channel_prompt, wrapped_job_prompt):
+            with self.subTest(wrapped_prompt=wrapped_prompt):
+                screen = [*wrapped_prompt, 'Apply these changes? [y/n]']
+                self.assertEqual(store.classify(screen)[0], 'needs_input')
 
 
 if __name__ == '__main__':
