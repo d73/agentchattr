@@ -1782,8 +1782,16 @@ async def websocket_endpoint(websocket: WebSocket):
                 if not text:
                     continue
                 try:
-                    rule = rules.propose(text, author, reason,
-                                         initial_status=initial_status if is_human else "pending")
+                    rule = rules.propose(
+                        text, author, reason,
+                        initial_status=initial_status if is_human else "pending",
+                        **({"roles": event["roles"]} if "roles" in event else {}),
+                    )
+                except ValueError as exc:
+                    await _send_ws_frame(websocket, json.dumps({
+                        "type": "rule_error", "error": str(exc),
+                    }))
+                    continue
                 except OSError:
                     log.exception("Could not save new rule")
                     await _send_ws_frame(websocket, json.dumps({
@@ -1825,11 +1833,22 @@ async def websocket_endpoint(websocket: WebSocket):
             elif event.get("type") in ("decision_edit", "rule_edit"):
                 rid = event.get("id")
                 if rid is not None:
-                    rules.edit(
-                        int(rid),
-                        text=event.get("text") or event.get("decision"),
-                        reason=event.get("reason"),
-                    )
+                    try:
+                        rules.edit(
+                            int(rid),
+                            text=event.get("text") or event.get("decision"),
+                            reason=event.get("reason"),
+                            **({"roles": event["roles"]} if "roles" in event else {}),
+                        )
+                    except ValueError as exc:
+                        await _send_ws_frame(websocket, json.dumps({
+                            "type": "rule_error", "error": str(exc),
+                        }))
+                    except OSError:
+                        log.exception("Could not save rule %s", rid)
+                        await _send_ws_frame(websocket, json.dumps({
+                            "type": "rule_error", "error": "Could not save the rule.",
+                        }))
                 continue
 
             elif event.get("type") in ("decision_delete", "rule_delete"):

@@ -9,6 +9,31 @@ from pathlib import Path
 
 MAX_TEXT_CHARS = 160
 MAX_REASON_CHARS = 240
+MAX_ROLE_CHARS = 20
+MAX_RULE_ROLES = 20
+_UNSET = object()
+
+
+def _normalize_roles(roles: object) -> list[str]:
+    if not isinstance(roles, list):
+        raise ValueError("Rule roles must be an array of role names.")
+    normalized = []
+    seen = set()
+    for value in roles:
+        if not isinstance(value, str):
+            raise ValueError("Rule roles must be an array of role names.")
+        role = value.strip()
+        if not 1 <= len(role) <= MAX_ROLE_CHARS or value.splitlines() != [value]:
+            raise ValueError(f"Each rule role must be a single line of 1 to {MAX_ROLE_CHARS} characters.")
+        key = role.casefold()
+        if key == "all":
+            raise ValueError("All is reserved for untagged rules.")
+        if key not in seen:
+            normalized.append(role)
+            seen.add(key)
+            if len(normalized) > MAX_RULE_ROLES:
+                raise ValueError(f"A rule can have at most {MAX_RULE_ROLES} distinct roles.")
+    return normalized
 
 
 class RuleStore:
@@ -118,9 +143,10 @@ class RuleStore:
     # --- Writes ---
 
     def propose(self, text: str, author: str, reason: str = "",
-                *, initial_status: str = "pending") -> dict:
+                *, initial_status: str = "pending", roles: object = _UNSET) -> dict:
         if initial_status not in ("pending", "draft", "active"):
             raise ValueError("Invalid initial rule status")
+        tags = None if roles is _UNSET else _normalize_roles(roles)
         with self._lock:
             r = {
                 "id": self._next_id,
@@ -131,6 +157,8 @@ class RuleStore:
                 "status": initial_status,
                 "created_at": time.time(),
             }
+            if tags is not None:
+                r["roles"] = tags
             self._rules.append(r)
             previous_epoch = self._epoch
             if initial_status == "active":
@@ -194,19 +222,29 @@ class RuleStore:
         return result
 
     def edit(self, rule_id: int, text: str | None = None,
-             reason: str | None = None) -> dict | None:
+             reason: str | None = None, *, roles: object = _UNSET) -> dict | None:
+        tags = None if roles is _UNSET else _normalize_roles(roles)
         with self._lock:
-            for r in self._rules:
+            for index, r in enumerate(self._rules):
                 if r["id"] == rule_id:
-                    was_active = r.get("status") == "active"
+                    updated = dict(r)
                     if text is not None:
-                        r["text"] = text.strip()[:MAX_TEXT_CHARS]
+                        updated["text"] = text.strip()[:MAX_TEXT_CHARS]
                     if reason is not None:
-                        r["reason"] = reason.strip()[:MAX_REASON_CHARS]
-                    if was_active:
+                        updated["reason"] = reason.strip()[:MAX_REASON_CHARS]
+                    if tags is not None:
+                        updated["roles"] = tags
+                    previous_epoch = self._epoch
+                    if r.get("status") == "active":
                         self._bump_epoch()
-                    self._save()
-                    result = dict(r)
+                    self._rules[index] = updated
+                    try:
+                        self._save()
+                    except OSError:
+                        self._rules[index] = r
+                        self._epoch = previous_epoch
+                        raise
+                    result = dict(updated)
                     break
             else:
                 return None
