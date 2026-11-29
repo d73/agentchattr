@@ -2215,6 +2215,22 @@ body.channels-in-sidebar #channel-bar {
     border-bottom-color: var(--success-soft);
 }
 
+.rules-group-header.active {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    white-space: nowrap;
+}
+
+.rules-group-header.active > span { flex-shrink: 0; }
+.rules-group-header .rule-heading-divider { opacity: 0.45; }
+.rules-group-header.active .rule-heading-role {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .rules-group-header.archived,
 .jobs-group-header.archived {
     color: rgba(239, 68, 68, 0.5);
@@ -2306,6 +2322,49 @@ body.channels-in-sidebar #channel-bar {
     align-items: center;
     gap: 6px;
 }
+
+.rule-card-roles,
+.rule-role-selected,
+.rule-role-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+
+.rule-card-roles { margin: 4px 0 0 12px; }
+.rule-role-editor { margin-block: 6px; }
+.rule-role-options:not(:empty) { margin-top: 4px; }
+.rule-role-editor .rule-role-selected > input {
+    flex: 1 1 120px;
+    width: auto;
+    min-width: 0;
+    color: var(--text);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 4px 6px;
+    font: inherit;
+}
+
+.rule-role-chip {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-full);
+    padding: 2px 6px;
+    color: var(--text-dim);
+    background: var(--bg-msg-hover);
+    font: inherit;
+    font-size: 11px;
+}
+
+button.rule-role-chip { cursor: pointer; }
+button.rule-role-chip:hover { color: var(--text); }
+.rule-role-hint { color: var(--text-dim); font-size: 11px; }
+.rule-role-hint:not(:empty) { margin-top: 4px; }
 
 .rule-status-dot,
 .job-status-dot {

@@ -9,6 +9,8 @@
 
 const RULE_MAX_CHARS = 160;
 const RULE_REASON_MAX_CHARS = 240;
+const RULE_ROLE_LIMIT = 20;
+const RULE_ROLE_LINE_BREAK = /[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -49,6 +51,34 @@ function setupRuleForm() {
 let _rulesArchivedExpanded = false;
 let _draggedRuleId = null;
 let _seenRuleIds = new Set();
+let _ruleRosterRoles = new Map();
+
+function refreshRuleRoster(agents, status) {
+    const next = new Map(Object.keys(agents)
+        .map(name => [name, status ? status[name]?.role : _ruleRosterRoles.get(name)])
+        .filter(([, role]) => role?.trim()));
+    const changed = next.size !== _ruleRosterRoles.size
+        || [...next].some(([name, role]) => _ruleRosterRoles.get(name) !== role);
+    _ruleRosterRoles = next;
+    if (changed && !document.getElementById('rules-panel').classList.contains('hidden')) {
+        renderRulesPanel();
+    }
+}
+
+function ruleRoleKey(role) {
+    return role.trim().toLowerCase();
+}
+
+function knownRuleRoles() {
+    const names = new Map();
+    const add = role => {
+        const key = ruleRoleKey(role);
+        if (key && key !== 'all' && !names.has(key)) names.set(key, role.trim());
+    };
+    for (const rule of window.rules) (rule.roles || []).forEach(add);
+    for (const role of _ruleRosterRoles.values()) add(role);
+    return [...names.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+}
 
 // ---------------------------------------------------------------------------
 // Core
@@ -61,6 +91,11 @@ function handleRuleEvent(action, rule) {
     } else if (['activate', 'deactivate', 'edit', 'approve'].includes(action)) {
         const idx = rules.findIndex(r => r.id === rule.id);
         if (idx >= 0) rules[idx] = rule;
+        if (action === 'edit') {
+            document.querySelectorAll('.rule-card.editing').forEach(card => {
+                if (card.dataset.id === String(rule.id)) cancelRuleEdit(card);
+            });
+        }
     } else if (action === 'delete') {
         window.rules = rules.filter(r => r.id !== rule.id);
         _seenRuleIds.delete(rule.id);
@@ -119,6 +154,12 @@ function renderRulesPanel() {
 
     // Preserve in-progress create form across re-renders
     const activeForm = list.querySelector('.job-create-form');
+    const openEditors = [...list.querySelectorAll('.rule-edit-area')].map(editor => ({
+        editor, id: editor.parentElement.dataset.id, role: editor.parentElement.dataset.roleGroup,
+        text: editor.parentElement.dataset.ruleText, roles: editor.parentElement.dataset.ruleRoles,
+    }));
+    const focusedEditor = openEditors.find(({ editor }) => editor.contains(document.activeElement));
+    const editFocus = focusedEditor && document.activeElement;
     let savedForm = null, savedFocusSelector = null, savedSelStart = 0, savedSelEnd = 0;
     if (activeForm) {
         const focused = document.activeElement;
@@ -149,35 +190,25 @@ function renderRulesPanel() {
         `;
         ghost.onclick = () => showCreateRule();
         list.appendChild(ghost);
-        // Centered helper text
-        const helper = document.createElement('div');
-        helper.className = 'rules-centered-hint';
-        helper.textContent = 'New rules are sent on the next agent trigger';
-        list.appendChild(helper);
-        if (savedForm) {
-            list.prepend(savedForm);
-            if (savedFocusSelector) {
-                const el = savedForm.querySelector(savedFocusSelector);
-                if (el) { el.focus(); try { el.setSelectionRange(savedSelStart, savedSelEnd); } catch {} }
-            }
-        }
-        return;
     }
 
-    // Group order: drafts, active, archive (mirrors jobs: to-do, active, closed)
-    const groups = [
-        { key: 'draft', label: 'DRAFTS', items: [] },
-        { key: 'active', label: 'ACTIVE', items: [] },
-        { key: 'archived', label: 'ARCHIVE', items: [] },
-    ];
+    const drafts = { key: 'draft', label: 'DRAFTS', items: [] };
+    const archive = { key: 'archived', label: 'ARCHIVE', items: [] };
+    const activeGroups = new Map(['All', ...knownRuleRoles()].map(role => [
+        ruleRoleKey(role), { key: 'active', label: role, items: [] },
+    ]));
     for (const r of panelRules) {
         const status = normalize(r.status);
-        const g = groups.find(g => g.key === status);
-        if (g) g.items.push(r);
-        else groups[2].items.push(r);
+        if (status === 'active') {
+            const keys = new Set((r.roles || []).map(ruleRoleKey).filter(key => activeGroups.has(key)));
+            if (!keys.size) keys.add('all');
+            for (const key of keys) activeGroups.get(key).items.push(r);
+        } else {
+            (status === 'draft' ? drafts : archive).items.push(r);
+        }
     }
 
-    for (const group of groups) {
+    for (const group of [drafts, ...activeGroups.values(), archive]) {
         group.items.sort((a, b) => b.id - a.id);
 
         const isCollapsible = group.key === 'archived';
@@ -186,7 +217,22 @@ function renderRulesPanel() {
         const header = document.createElement('div');
         header.className = 'rules-group-header ' + group.key + (isCollapsed ? ' collapsed' : '');
         const isEmpty = group.items.length === 0;
-        header.textContent = isEmpty ? group.label : `${group.label} (${group.items.length})`;
+        if (group.key === 'active') {
+            const divider = document.createElement('span');
+            divider.className = 'rule-heading-divider';
+            divider.textContent = '|';
+            const role = document.createElement('span');
+            role.className = 'rule-heading-role';
+            role.title = role.textContent = group.label;
+            header.append('ACTIVE', divider, role);
+            if (!isEmpty) {
+                const count = document.createElement('span');
+                count.textContent = `(${group.items.length})`;
+                header.append(count);
+            }
+        } else {
+            header.textContent = isEmpty ? group.label : `${group.label} (${group.items.length})`;
+        }
         if (isEmpty) header.classList.add('empty-group');
         if (isCollapsible) {
             header.onclick = () => {
@@ -236,7 +282,10 @@ function renderRulesPanel() {
             card.className = 'rule-card';
             card.dataset.id = d.id;
             card.draggable = true;
-            card.onclick = () => editRule(d.id);
+            card.dataset.roleGroup = group.label;
+            card.dataset.ruleText = d.text || '';
+            card.dataset.ruleRoles = JSON.stringify(d.roles || []);
+            card.onclick = () => editRule(card, d);
 
             card.addEventListener('dragstart', (e) => {
                 _draggedRuleId = d.id;
@@ -256,6 +305,25 @@ function renderRulesPanel() {
                     <div class="rule-text">${window.escapeHtml(d.text || d.decision || '')}</div>
                 </div>
             `;
+            if (d.roles?.length && (group.key !== 'active' || d.roles.length > 1)) {
+                const chips = document.createElement('div');
+                chips.className = 'rule-card-roles';
+                for (const role of d.roles) {
+                    const chip = document.createElement('span');
+                    chip.className = 'rule-role-chip';
+                    chip.title = chip.textContent = role;
+                    chips.append(chip);
+                }
+                card.append(chips);
+            }
+            const savedEdit = openEditors.find(item => item.id === card.dataset.id
+                && item.role === card.dataset.roleGroup && item.text === card.dataset.ruleText
+                && item.roles === card.dataset.ruleRoles);
+            if (savedEdit) {
+                card.classList.add('editing');
+                card.append(savedEdit.editor);
+                savedEdit.editor.querySelector('.rule-role-editor').dispatchEvent(new Event('roles-refresh'));
+            }
             itemsInner.appendChild(card);
         }
 
@@ -295,11 +363,13 @@ function renderRulesPanel() {
     // Re-insert preserved create form at top
     if (savedForm) {
         list.prepend(savedForm);
+        savedForm.querySelector('.rule-role-editor').dispatchEvent(new Event('roles-refresh'));
         if (savedFocusSelector) {
             const el = savedForm.querySelector(savedFocusSelector);
             if (el) { el.focus(); try { el.setSelectionRange(savedSelStart, savedSelEnd); } catch {} }
         }
     }
+    if (editFocus?.isConnected) editFocus.focus();
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +398,93 @@ function updateRulesBadge() {
 // CRUD
 // ---------------------------------------------------------------------------
 
+function createRuleRoleEditor(values = []) {
+    const editor = document.createElement('div');
+    editor.className = 'rule-role-editor';
+    editor.innerHTML = `
+        <div class="rule-role-selected">
+            <span>Roles:</span>
+            <input type="text" aria-label="Rule role" placeholder="+ Role (blank = All)" autocomplete="off">
+        </div>
+        <div class="rule-role-options"></div>
+        <div class="rule-role-hint" aria-live="polite"></div>
+    `;
+    const input = editor.querySelector('input');
+    const options = editor.querySelector('.rule-role-options');
+    const hint = editor.querySelector('.rule-role-hint');
+    const roles = new Map(values.map(role => [ruleRoleKey(role), role]));
+
+    function chip(label, accessibleLabel, handler) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'rule-role-chip';
+        button.title = button.textContent = label;
+        button.setAttribute('aria-label', accessibleLabel);
+        button.addEventListener('click', handler);
+        return button;
+    }
+
+    function refreshOptions() {
+        options.replaceChildren(...knownRuleRoles()
+            .filter(role => !roles.has(ruleRoleKey(role)))
+            .map(role => chip(`+ ${role}`, `Add ${role}`, () => {
+                if (add(role)) input.focus();
+            })));
+    }
+
+    function refresh() {
+        for (const button of input.parentElement.querySelectorAll('button')) button.remove();
+        for (const [key, role] of roles) {
+            input.before(chip(`${role} ×`, `Remove ${role}`, () => {
+                roles.delete(key);
+                hint.textContent = '';
+                refresh();
+                input.focus();
+            }));
+        }
+        refreshOptions();
+    }
+
+    function add(raw) {
+        const role = raw.trim();
+        const key = ruleRoleKey(role);
+        hint.textContent = '';
+        if (key === 'all') hint.textContent = 'Leave empty for All';
+        else if (Array.from(role).length > RULE_ROLE_LIMIT || RULE_ROLE_LINE_BREAK.test(raw)) {
+            hint.textContent = 'Use up to 20 characters on one line.';
+        } else if (key && !roles.has(key) && roles.size >= RULE_ROLE_LIMIT) {
+            hint.textContent = 'Add up to 20 roles.';
+        }
+        if (hint.textContent) return false;
+        if (key && !roles.has(key)) roles.set(key, role);
+        input.value = '';
+        refresh();
+        return true;
+    }
+
+    input.addEventListener('input', () => { hint.textContent = ''; });
+    input.addEventListener('paste', event => {
+        if (!RULE_ROLE_LINE_BREAK.test(event.clipboardData.getData('text'))) return;
+        event.preventDefault();
+        hint.textContent = 'Use up to 20 characters on one line.';
+    });
+    input.addEventListener('keydown', event => {
+        if (event.isComposing) return;
+        if (event.key === 'Enter' || event.key === ',') {
+            event.preventDefault();
+            add(input.value);
+        } else if (event.key === 'Backspace' && !input.value && roles.size) {
+            roles.delete([...roles.keys()].at(-1));
+            hint.textContent = '';
+            refresh();
+        }
+    });
+    editor.addEventListener('roles-refresh', refreshOptions);
+    editor.readRoles = () => add(input.value) ? [...roles.values()] : null;
+    refresh();
+    return editor;
+}
+
 function showCreateRule() {
     const list = document.getElementById('rules-list');
     if (!list) return;
@@ -344,6 +501,7 @@ function showCreateRule() {
             <button type="submit" class="create-btn">Activate</button>
         </div>
     `;
+    form.querySelector('.job-create-actions').before(createRuleRoleEditor());
     list.prepend(form);
     form.querySelector('.rule-create-text').focus();
     form.querySelector('.cancel-btn').addEventListener('click', () => form.remove());
@@ -361,6 +519,8 @@ function submitCreateRule(form, initialStatus) {
     const textInput = form.querySelector('.rule-create-text');
     const text = (textInput.value || '').trim();
     if (!text) { textInput.focus(); return; }
+    const roles = form.querySelector('.rule-role-editor').readRoles();
+    if (!roles) return;
 
     window.ws.send(JSON.stringify({
         type: 'rule_propose',
@@ -368,6 +528,7 @@ function submitCreateRule(form, initialStatus) {
         author: window.username,
         channel: window.activeChannel,
         initial_status: initialStatus,
+        roles,
     }));
     form.remove();
 }
@@ -384,13 +545,11 @@ function toggleRuleStatus(id) {
     }
 }
 
-function editRule(id) {
-    const rules = window.rules;
-    const d = rules.find(r => r.id === id);
-    if (!d) return;
-
-    const card = document.querySelector(`.rule-card[data-id="${id}"]`);
-    if (!card || card.classList.contains('editing')) return;
+function editRule(card, d) {
+    if (card.classList.contains('editing')) return;
+    document.querySelectorAll('.rule-card.editing').forEach(other => {
+        if (other.dataset.id === card.dataset.id) cancelRuleEdit(other);
+    });
     card.classList.add('editing');
 
     const editArea = document.createElement('div');
@@ -400,12 +559,22 @@ function editRule(id) {
         <textarea class="rule-edit-field" maxlength="${RULE_MAX_CHARS}" rows="1" data-limit="${RULE_MAX_CHARS}">${window.escapeHtml(d.text || '')}</textarea>
         <div class="char-counter">${(d.text || '').length}/${RULE_MAX_CHARS}</div>
         <div class="rule-edit-actions">
-            <button class="save-btn" onclick="event.stopPropagation();saveRuleEdit(${id})">Save</button>
-            <button class="cancel-btn" onclick="event.stopPropagation();cancelRuleEdit(${id})">Cancel</button>
+            <button type="button" class="save-btn">Save</button>
+            <button type="button" class="cancel-btn">Cancel</button>
             <span style="flex:1"></span>
-            <button class="delete-inline-btn" onclick="event.stopPropagation();deleteRule(${id})">Delete</button>
+            <button type="button" class="delete-inline-btn">Delete</button>
         </div>
     `;
+    const roleEditor = createRuleRoleEditor(d.roles);
+    editArea.querySelector('.rule-edit-actions').before(roleEditor);
+    editArea.querySelector('.save-btn').onclick = () => {
+        const text = editArea.querySelector('.rule-edit-field').value.trim();
+        if (!text) return;
+        const roles = roleEditor.readRoles();
+        if (roles) window.ws.send(JSON.stringify({ type: 'rule_edit', id: d.id, text, roles }));
+    };
+    editArea.querySelector('.cancel-btn').onclick = () => cancelRuleEdit(editArea.parentElement);
+    editArea.querySelector('.delete-inline-btn').onclick = () => deleteRule(d.id);
     card.appendChild(editArea);
 
     // Wire auto-grow + counters on edit fields
@@ -428,28 +597,9 @@ function editRule(id) {
     firstField.selectionStart = firstField.selectionEnd = firstField.value.length;
 }
 
-function saveRuleEdit(id) {
-    const card = document.querySelector(`.rule-card[data-id="${id}"]`);
-    if (!card) return;
-
-    const field = card.querySelector('.rule-edit-field');
-    const newText = field?.value.trim();
-
-    if (!newText) return;
-
-    window.ws.send(JSON.stringify({
-        type: 'rule_edit',
-        id,
-        text: newText,
-    }));
-}
-
-function cancelRuleEdit(id) {
-    const card = document.querySelector(`.rule-card[data-id="${id}"]`);
-    if (!card) return;
+function cancelRuleEdit(card) {
     card.classList.remove('editing');
-    const editArea = card.querySelector('.rule-edit-area');
-    if (editArea) editArea.remove();
+    card.querySelector('.rule-edit-area')?.remove();
 }
 
 function startDeleteRule(id) {
@@ -542,9 +692,6 @@ window.toggleRulesPanel = toggleRulesPanel;
 window.remindAgents = remindAgents;
 window.showCreateRule = showCreateRule;
 window.toggleRuleStatus = toggleRuleStatus;
-window.editRule = editRule;
-window.saveRuleEdit = saveRuleEdit;
-window.cancelRuleEdit = cancelRuleEdit;
 window.startDeleteRule = startDeleteRule;
 window.deleteRule = deleteRule;
 window.cancelDeleteRule = cancelDeleteRule;
