@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -8,6 +8,36 @@ import app
 
 
 class RoleWriteAccessTests(unittest.TestCase):
+    def test_registration_accepts_native_wrapper_and_rejects_cross_origin_browser(self):
+        api = FastAPI()
+        api.add_api_route("/api/register", app.register_agent, methods=["POST"])
+        registry = Mock()
+        registry.register.return_value = {"name": "codex"}
+        body = {"base": "codex", "role": "Reviewer"}
+
+        with (
+            patch.object(app, "app", api),
+            patch.object(app, "session_token", None),
+            patch.object(app, "registry", registry),
+            patch.object(app, "_assign_startup_role", return_value=False) as assign,
+            patch("mcp_bridge._presence", {}),
+            patch("mcp_bridge._activity_known", {}),
+        ):
+            app._install_security_middleware("role-fixture", {"server": {"port": 8345}})
+            with TestClient(api, client=("127.0.0.1", 50001)) as local:
+                rejected = local.post("/api/register", json=body, headers={"Origin": "http://example.invalid:8345"})
+                self.assertEqual(rejected.status_code, 403)
+                registry.register.assert_not_called()
+                assign.assert_not_called()
+
+                native = local.post("/api/register", json=body)
+                self.assertEqual(native.status_code, 200)
+                self.assertEqual(native.json()["role"], "Reviewer")
+                assign.assert_called_once_with("codex", "Reviewer")
+
+                same_origin = local.post("/api/register", json=body, headers={"Origin": "http://127.0.0.1:8345"})
+                self.assertEqual(same_origin.status_code, 200)
+
     def test_role_writes_require_a_local_client_and_browser_session(self):
         api = FastAPI()
         api.add_api_route("/api/roles", app.get_roles, methods=["GET"])
