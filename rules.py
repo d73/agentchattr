@@ -117,7 +117,10 @@ class RuleStore:
 
     # --- Writes ---
 
-    def propose(self, text: str, author: str, reason: str = "") -> dict | None:
+    def propose(self, text: str, author: str, reason: str = "",
+                *, initial_status: str = "pending") -> dict:
+        if initial_status not in ("pending", "draft", "active"):
+            raise ValueError("Invalid initial rule status")
         with self._lock:
             r = {
                 "id": self._next_id,
@@ -125,12 +128,20 @@ class RuleStore:
                 "text": text.strip()[:MAX_TEXT_CHARS],
                 "author": author.strip(),
                 "reason": reason.strip()[:MAX_REASON_CHARS],
-                "status": "pending",
+                "status": initial_status,
                 "created_at": time.time(),
             }
-            self._next_id += 1
             self._rules.append(r)
-            self._save()
+            previous_epoch = self._epoch
+            if initial_status == "active":
+                self._bump_epoch()
+            try:
+                self._save()
+            except OSError:
+                self._rules.pop()
+                self._epoch = previous_epoch
+                raise
+            self._next_id += 1
         self._fire("propose", r)
         return r
 
