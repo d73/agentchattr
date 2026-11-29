@@ -536,7 +536,7 @@ def _report_rule_sync(server_port: int, agent_name: str, epoch: int, token: str 
 
 def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = False, trigger_flag=None,
                    server_port: int = 8300, agent_name: str = "", get_token_fn=None,
-                   refresh_interval: int = 10, get_identity_id_fn=None):
+                   refresh_interval: int = 10, get_identity_id_fn=None, launcher_role: str | None = None):
     """Poll queue file and inject an MCP read task when triggered."""
     first_mention = True
     last_rules_epoch = 0  # 0 = unknown/cold start — will inject on first trigger
@@ -566,8 +566,7 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
 
                 # Use current identity (may have changed via rename)
                 current_name, _ = get_identity_fn()
-                # Append role if set — check both current name and base name
-                role = _fetch_role(server_port, current_name)
+                role = _fetch_role(server_port, current_name) or launcher_role
                 if not role and current_name != agent_name:
                     role = _fetch_role(server_port, agent_name)
                 if role:
@@ -619,8 +618,38 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
+def _parse_wrapper_args(agent_names, argv=None):
     import argparse
+
+    def role_label(value):
+        role = value.strip()
+        if not role or len(role) > 20 or value.splitlines() != [value]:
+            raise argparse.ArgumentTypeError("role must be a single line of 1 to 20 characters")
+        return role
+
+    parser = argparse.ArgumentParser(description="Agent wrapper with chat auto-trigger")
+    parser.add_argument("agent", choices=agent_names, help=f"Agent to wrap ({', '.join(agent_names)})")
+    parser.add_argument("--no-restart", action="store_true", help="Do not restart on exit")
+    parser.add_argument("--label", type=str, default=None, help="Custom display label")
+    parser.add_argument("--name", type=str, default=None, help="Requested name (converted to a lowercase chat ID)")
+    parser.add_argument("--role", type=role_label, metavar="ROLE", help="Default role for this wrapper process")
+    # Per-project isolation flags (must match the server's flags so wrappers
+    # launched separately connect to the right instance). Values are consumed
+    # by apply_cli_overrides() above; listing here so --help shows them.
+    parser.add_argument("--data-dir",      default=None, help="Override server.data_dir (path)")
+    parser.add_argument("--port",          default=None, help="Override server.port (int)")
+    parser.add_argument("--mcp-http-port", default=None, help="Override mcp.http_port (int)")
+    parser.add_argument("--mcp-sse-port",  default=None, help="Override mcp.sse_port (int)")
+    parser.add_argument("--upload-dir",    default=None, help="Override images.upload_dir (path)")
+    argv = sys.argv[1:] if argv is None else argv
+    if "--" in argv:
+        separator = argv.index("--")
+        args, extra = parser.parse_known_args(argv[:separator])
+        return args, extra + argv[separator + 1:]
+    return parser.parse_known_args(argv)
+
+
+def main():
     import urllib.error
     import urllib.request
 
@@ -631,27 +660,7 @@ def main():
     # launched with matching flags.
     apply_cli_overrides()
     config = load_config(ROOT)
-
-    agent_names = list(config.get("agents", {}).keys())
-
-    parser = argparse.ArgumentParser(description="Agent wrapper with chat auto-trigger")
-    parser.add_argument("agent", choices=agent_names, help=f"Agent to wrap ({', '.join(agent_names)})")
-    parser.add_argument("--no-restart", action="store_true", help="Do not restart on exit")
-    parser.add_argument("--label", type=str, default=None, help="Custom display label")
-    parser.add_argument("--name", type=str, default=None, help="Requested name (converted to a lowercase chat ID)")
-    # Per-project isolation flags (must match the server's flags so wrappers
-    # launched separately connect to the right instance). Values are consumed
-    # by apply_cli_overrides() above; listing here so --help shows them.
-    parser.add_argument("--data-dir",      default=None, help="Override server.data_dir (path)")
-    parser.add_argument("--port",          default=None, help="Override server.port (int)")
-    parser.add_argument("--mcp-http-port", default=None, help="Override mcp.http_port (int)")
-    parser.add_argument("--mcp-sse-port",  default=None, help="Override mcp.sse_port (int)")
-    parser.add_argument("--upload-dir",    default=None, help="Override images.upload_dir (path)")
-    args, extra = parser.parse_known_args()
-    # argparse keeps the '--' separator when an option (e.g. --name) precedes it;
-    # forwarding it would make the agent CLI read its flags as positional args.
-    if extra and extra[0] == "--":
-        extra = extra[1:]
+    args, extra = _parse_wrapper_args(list(config.get("agents", {})))
 
     agent = args.agent
     agent_cfg = config.get("agents", {}).get(agent, {})
@@ -860,6 +869,12 @@ def main():
     _is_multi_instance = _needs_identity_hint(registration, args.name)
     _trigger_flag = [False]  # shared: queue watcher sets True, activity checker reads
     _refresh_interval = 10  # default; overridden per-trigger by server settings
+    watcher_kwargs = {
+        "is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
+        "server_port": server_port, "agent_name": assigned_name,
+        "get_token_fn": get_token, "refresh_interval": _refresh_interval,
+        "get_identity_id_fn": get_identity_id, "launcher_role": args.role,
+    }
 
     def start_watcher(inject_fn):
         nonlocal _watcher_inject_fn, _watcher_thread
@@ -867,10 +882,7 @@ def main():
         _watcher_thread = threading.Thread(
             target=_queue_watcher,
             args=(get_identity, inject_fn),
-            kwargs={"is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
-                    "server_port": server_port, "agent_name": assigned_name,
-                    "get_token_fn": get_token, "refresh_interval": _refresh_interval,
-                    "get_identity_id_fn": get_identity_id},
+            kwargs=watcher_kwargs,
             daemon=True,
         )
         _watcher_thread.start()
@@ -883,10 +895,7 @@ def main():
                 _watcher_thread = threading.Thread(
                     target=_queue_watcher,
                     args=(get_identity, _watcher_inject_fn),
-                    kwargs={"is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
-                            "server_port": server_port, "agent_name": assigned_name,
-                            "get_token_fn": get_token, "refresh_interval": _refresh_interval,
-                            "get_identity_id_fn": get_identity_id},
+                    kwargs=watcher_kwargs,
                     daemon=True,
                 )
                 _watcher_thread.start()
