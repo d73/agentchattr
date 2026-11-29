@@ -216,11 +216,15 @@ class PluginHostTests(unittest.TestCase):
         store.on_message.assert_not_called()
 
         legacy_host = self.host()
-        legacy_host.load({"renamed": entry("renamed", legacy=True)}, self.services, prepare=prepare)
+        legacy_host.load({"renamed": entry("renamed", legacy=True),
+                          "second": entry("second", legacy=True)}, self.services, prepare=prepare)
         self.assertEqual([name for name, _ in legacy_host.tools], ["renamed_list_jobs"])
         self.assertEqual(bridge.orch_job_auth, ("renamed", self.root / ".orchestrator.env"))
         self.assertTrue(callable(bridge.orch_presence_changed))
+        self.assertEqual(web.state.orch_events.coordinator, "renamed")
         store.on_message.assert_called_once_with(web.state.orch_events.message_added, committed_only=True)
+        self.assertIn("second plugin failed during startup: only one plugin can activate",
+                      legacy_host.log_path.read_text(encoding="utf-8"))
 
     def test_no_plugins_leaves_html_and_transports_unchanged(self):
         empty = self.host()
