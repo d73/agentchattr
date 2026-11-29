@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 import app
 from jobs import JobStore
-from run import _publish_orch_gate
+from plugin_compat import _publish_orch_gate
 from store import MessageStore
 
 

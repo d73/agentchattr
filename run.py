@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-import json
 import re
 import secrets
 import sys
@@ -11,38 +10,10 @@ import time
 import logging
 from functools import partial
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
 
 # Ensure the project directory is on the import path
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT))
-
-
-def _publish_orch_gate(jobs, store, job_uid, *, coordinator, gate, revision, choices, text, operation_id):
-    def add_card(channel, binding, source_message_id):
-        # Reuse the card if persisting the separate Job record needs a retry.
-        key = json.dumps([job_uid, coordinator, gate, revision, operation_id])
-        card_uid = str(uuid5(NAMESPACE_URL, "agentchattr:orch-gate:" + key))
-        metadata = {"orch_gate": binding, "choices": choices, "resolved": False}
-        parent = store.get_by_id(source_message_id) if source_message_id is not None else None
-        for message in reversed(store.get_orch_workflow_messages(channel, job_uid)):
-            workflow = (message.get("metadata") or {}).get("orch_workflow", {})
-            if workflow.get("prompt_id") == message["id"]:
-                parent = message
-                break
-        card = store.add(coordinator, text, msg_type="decision", channel=channel,
-                         reply_to=parent["id"] if parent and parent["channel"] == channel else None,
-                         metadata=metadata, uid=card_uid, sender_kind="agent", once=True)
-        recorded = card.get("metadata") or {}
-        if (card.get("type"), card.get("channel"), card.get("sender"), card.get("text"),
-            recorded.get("orch_gate"), recorded.get("choices"), recorded.get("resolved")) != (
-            "decision", channel, coordinator, text, binding, choices, False
-        ):
-            raise ValueError("Orch gate card binding does not match")
-        return card["id"]
-
-    return jobs.publish_orch_gate(job_uid, coordinator=coordinator, gate=gate, revision=revision,
-                                  choices=choices, text=text, operation_id=operation_id, add_card=add_card)
 
 
 def _parse_args():
@@ -150,36 +121,15 @@ def main():
     mcp_bridge._ROLES_FILE = data_dir / "roles.json"
     mcp_bridge._load_roles()
 
+    from plugin_compat import prepare_plugin, reset_plugin_integration
+
     plugins = None
-    mcp_bridge.orch_job_auth = None
-    mcp_bridge.orch_presence_changed = None
+    reset_plugin_integration(mcp_bridge)
     if config.get("plugins"):
         from copy import deepcopy
         from plugin_host import PluginHost, Services
-        from orch_workflow import complete_orch_workflow, list_orch_workflow_actions
-        from orch_workflow import publish_orch_workflow, read_orch_workflow
-        from orch_workflow import publish_orch_history_event
-        from orch_events import OrchEvents
 
         plugins = PluginHost(data_dir)
-        orch_entry = config["plugins"].get("orch")
-        orch_settings = orch_entry.get("settings", {}) if isinstance(orch_entry, dict) else {}
-        orch_identity = orch_settings.get("assignee") if isinstance(orch_settings, dict) else None
-        orch_channel = orch_settings.get("channel") if isinstance(orch_settings, dict) else None
-        orch_events = None
-        if all(isinstance(item, str) and item.strip() for item in (orch_identity, orch_channel)):
-            orch_events = OrchEvents(orch_channel, orch_identity, jobs, data_dir / "orch-reset-receipts.sqlite3")
-
-        def transition_plugin_job(job_id, event, *, actor, actor_kind, expected_scope, **details):
-            if (actor_kind != "orch" or not isinstance(expected_scope, dict)
-                    or not {"channel", "type"}.issubset(expected_scope)
-                    or not isinstance(orch_identity, str) or actor != orch_identity):
-                raise ValueError("Job plugin transitions require a scoped Orch actor")
-            if event == "reopen":
-                raise ValueError("Job reopen requires a committed approval request")
-            return jobs.transition_job(job_id, event, actor=actor, actor_kind=actor_kind,
-                                       expected_scope=expected_scope, **details)
-
         services = Services(
             list_jobs=lambda **filters: deepcopy(jobs.list_all(**filters)),
             get_job=lambda job_id: deepcopy(jobs.get(job_id)),
@@ -188,33 +138,11 @@ def main():
             agent_status=lambda: deepcopy(app_agents.get_status()),
             online_agents=mcp_bridge._get_online,
             get_message=lambda message_id: deepcopy(store.get_by_id(message_id)),
-            transition_job=transition_plugin_job,
-            publish_orch_gate=partial(_publish_orch_gate, jobs, store),
-            read_orch_gate=jobs.read_orch_gate,
-            publish_orch_workflow=partial(publish_orch_workflow, jobs, store),
-            read_orch_workflow=partial(read_orch_workflow, jobs, store),
-            activate_orch_workflow=jobs.activate_orch_workflow,
-            list_orch_workflow_actions=partial(list_orch_workflow_actions, jobs, store),
-            complete_orch_workflow=partial(complete_orch_workflow, jobs, store),
-            publish_orch_history_event=partial(publish_orch_history_event, jobs),
-            subscribe_orch_events=orch_events.subscribe if orch_events else None,
         )
-        plugins.load(config["plugins"], services, core_routes=app.router.routes,
+        prepare = partial(prepare_plugin, app=app, bridge=mcp_bridge, jobs=jobs, store=store,
+                          registry=registry, agents=app_agents, data_dir=data_dir)
+        plugins.load(config["plugins"], services, prepare=prepare, core_routes=app.router.routes,
                      core_tools=(tool.__name__ for tool in mcp_bridge._ALL_TOOLS))
-        if isinstance(orch_identity, str) and orch_identity.strip() and any(
-            name == "orch_list_jobs" for name, _ in plugins.tools
-        ):
-            mcp_bridge.orch_job_auth = (orch_identity, data_dir.resolve() / ".orchestrator.env")
-            if orch_events is not None:
-                app.state.orch_events = orch_events
-                store.on_message(orch_events.message_added, committed_only=True)
-
-                def publish_online_worker(name):
-                    worker = registry.get_instance(name)
-                    if worker and worker["base"] == "codex" and worker["state"] == "active":
-                        orch_events.roster_changed(registry.get_all(), app_agents.get_status())
-
-                mcp_bridge.orch_presence_changed = publish_online_worker
         plugins.install_http(app)
         app.state.plugins = plugins
 
