@@ -334,30 +334,30 @@ function showCreateRule() {
     const existing = list.querySelector('.job-create-form');
     if (existing) { existing.remove(); return; }
 
-    const form = document.createElement('div');
+    const form = document.createElement('form');
     form.className = 'job-create-form';
     form.innerHTML = `
-        <input type="text" placeholder="Write a short rule agents should follow" class="rule-create-text" maxlength="160" autofocus>
+        <input type="text" placeholder="Write a short rule agents should follow" class="rule-create-text" maxlength="${RULE_MAX_CHARS}" autofocus>
         <div class="job-create-actions">
-            <button class="cancel-btn" onclick="this.closest('.job-create-form').remove()">Cancel</button>
-            <button class="create-btn" onclick="submitCreateRule(this)">Create</button>
+            <button type="button" class="cancel-btn">Cancel</button>
+            <button type="button" class="rule-draft-btn cancel-btn">Draft</button>
+            <button type="submit" class="create-btn">Activate</button>
         </div>
     `;
     list.prepend(form);
-    const textInput = form.querySelector('.rule-create-text');
-    textInput.focus();
-    textInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            submitCreateRule(form.querySelector('.create-btn'));
-        } else if (e.key === 'Escape') {
-            form.remove();
-        }
+    form.querySelector('.rule-create-text').focus();
+    form.querySelector('.cancel-btn').addEventListener('click', () => form.remove());
+    form.querySelector('.rule-draft-btn').addEventListener('click', () => submitCreateRule(form, 'draft'));
+    form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        submitCreateRule(form, 'active');
+    });
+    form.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') form.remove();
     });
 }
 
-function submitCreateRule(btn) {
-    const form = btn.closest('.job-create-form');
+function submitCreateRule(form, initialStatus) {
     const textInput = form.querySelector('.rule-create-text');
     const text = (textInput.value || '').trim();
     if (!text) { textInput.focus(); return; }
@@ -367,6 +367,7 @@ function submitCreateRule(btn) {
         text: text,
         author: window.username,
         channel: window.activeChannel,
+        initial_status: initialStatus,
     }));
     form.remove();
 }
@@ -540,7 +541,6 @@ window.updateRulesBadge = updateRulesBadge;
 window.toggleRulesPanel = toggleRulesPanel;
 window.remindAgents = remindAgents;
 window.showCreateRule = showCreateRule;
-window.submitCreateRule = submitCreateRule;
 window.toggleRuleStatus = toggleRuleStatus;
 window.editRule = editRule;
 window.saveRuleEdit = saveRuleEdit;
