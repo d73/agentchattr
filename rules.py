@@ -9,24 +9,30 @@ from pathlib import Path
 
 MAX_TEXT_CHARS = 160
 MAX_REASON_CHARS = 240
+MAX_ROLE_CHARS = 20
+MAX_RULE_ROLES = 20
 _UNSET = object()
 
 
 def _normalize_roles(roles: object) -> list[str]:
     if not isinstance(roles, list):
-        raise ValueError("Rule roles must be an array of nonblank role names.")
+        raise ValueError("Rule roles must be an array of role names.")
     normalized = []
     seen = set()
-    for role in roles:
-        if not isinstance(role, str) or not role.strip():
-            raise ValueError("Rule roles must be an array of nonblank role names.")
-        role = role.strip()
+    for value in roles:
+        if not isinstance(value, str):
+            raise ValueError("Rule roles must be an array of role names.")
+        role = value.strip()
+        if not 1 <= len(role) <= MAX_ROLE_CHARS or value.splitlines() != [value]:
+            raise ValueError(f"Each rule role must be a single line of 1 to {MAX_ROLE_CHARS} characters.")
         key = role.casefold()
         if key == "all":
             raise ValueError("All is reserved for untagged rules.")
         if key not in seen:
             normalized.append(role)
             seen.add(key)
+            if len(normalized) > MAX_RULE_ROLES:
+                raise ValueError(f"A rule can have at most {MAX_RULE_ROLES} distinct roles.")
     return normalized
 
 

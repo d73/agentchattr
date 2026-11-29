@@ -169,7 +169,10 @@ class RuleProposalTests(unittest.TestCase):
                 {"type": "rule_make_draft", "id": 2},
             ):
                 socket.send_json(event)
-            for invalid in (None, "Leader", [1], [" "], [" all "]):
+            for invalid in (
+                None, "Leader", [1], [" "], [" all "], ["L" * 21],
+                ["Lead\ner"], ["Leader\n"], [f"Role {n}" for n in range(21)],
+            ):
                 for event in ({"type": "rule_propose", "text": "Invalid"},
                               {"type": "rule_edit", "id": 2, "text": "Invalid"}):
                     socket.send_json({**event, "roles": invalid})
@@ -195,6 +198,12 @@ class RuleProposalTests(unittest.TestCase):
              ("edit", ["Leader", "Reviewer"]), ("edit", []), ("activate", [])],
             [(action, rule["roles"]) for (action, rule), _ in on_change.call_args_list],
         )
+
+    def test_role_limit_counts_distinct_normalized_labels(self):
+        rules, _ = self.stores
+        tags = ["L" * 20, *(f"Role {n}" for n in range(19))]
+        rule = rules.propose("Tagged rule", "Derek", roles=[*tags, " role 0 "])
+        self.assertEqual(tags, rule["roles"])
 
     def test_role_edit_can_retry_after_failed_save(self):
         rules, _ = self.stores
