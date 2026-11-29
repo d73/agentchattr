@@ -1,5 +1,6 @@
 """Rules beyond the old caps persist, and proposal cards reflect actual results."""
 import asyncio
+import json
 import sys
 import tempfile
 import unittest
@@ -147,6 +148,70 @@ class RuleProposalTests(unittest.TestCase):
         self.assertEqual({"rule_id": rule["id"], "text": "Consider this", "status": "pending"},
                          card["metadata"])
         self.assertEqual(0, rules.epoch)
+
+    def test_browser_rule_roles_persist_and_follow_status_changes(self):
+        rules_path = self.tmp_path / "rules.json"
+        rules_path.write_text(json.dumps([
+            {"id": 1, "decision": "Legacy rule", "status": "approved"},
+        ]), encoding="utf-8")
+        rules = RuleStore(str(rules_path))
+        self.stack.enter_context(patch.object(app, "rules", rules))
+        on_change = Mock()
+        rules.on_change(on_change)
+
+        with self.browser_client().websocket_connect("/ws?token=browser-fixture") as socket:
+            for event in (
+                {"type": "rule_propose", "text": "Tagged rule",
+                 "roles": [" Leader ", "leader", "Reviewer"]},
+                {"type": "rule_activate", "id": 2},
+                {"type": "rule_edit", "id": 2, "text": "Edited"},
+                {"type": "rule_deactivate", "id": 2},
+                {"type": "rule_make_draft", "id": 2},
+            ):
+                socket.send_json(event)
+            for invalid in (None, "Leader", [1], [" "], [" all "]):
+                for event in ({"type": "rule_propose", "text": "Invalid"},
+                              {"type": "rule_edit", "id": 2, "text": "Invalid"}):
+                    socket.send_json({**event, "roles": invalid})
+                    self.assertEqual("rule_error", socket.receive_json()["type"])
+
+            legacy, saved = RuleStore(str(rules_path)).list_all()
+            self.assertNotIn("roles", legacy)
+            self.assertEqual("active", legacy["status"])
+            self.assertEqual(("Edited", "draft", ["Leader", "Reviewer"]),
+                             (saved["text"], saved["status"], saved["roles"]))
+
+            socket.send_json({"type": "rule_edit", "id": 2, "roles": []})
+            socket.send_json({"type": "rule_activate", "id": 2})
+            socket.send_json({"type": "rule_edit", "id": 2, "roles": None})
+            self.assertEqual("rule_error", socket.receive_json()["type"])
+
+        restored = RuleStore(str(rules_path))
+        self.assertEqual([], restored.get(2)["roles"])
+        self.assertEqual(["Legacy rule", "Edited"], restored.active_list()["rules"])
+        self.assertEqual(
+            [("propose", ["Leader", "Reviewer"]), ("activate", ["Leader", "Reviewer"]),
+             ("edit", ["Leader", "Reviewer"]), ("deactivate", ["Leader", "Reviewer"]),
+             ("edit", ["Leader", "Reviewer"]), ("edit", []), ("activate", [])],
+            [(action, rule["roles"]) for (action, rule), _ in on_change.call_args_list],
+        )
+
+    def test_role_edit_can_retry_after_failed_save(self):
+        rules, _ = self.stores
+        rule = rules.propose("Active rule", "Derek", initial_status="active", roles=["Leader"])
+        self.assertEqual(["Active rule"], rules.active_list()["rules"])
+        on_change = Mock()
+        rules.on_change(on_change)
+        with patch.object(rules, "_save", side_effect=OSError), self.assertRaises(OSError):
+            rules.edit(rule["id"], text="Edited", roles=["Reviewer"])
+        self.assertEqual(rule, rules.get(rule["id"]))
+        self.assertEqual(1, rules.epoch)
+        on_change.assert_not_called()
+
+        updated = rules.edit(rule["id"], text="Edited", roles=["Reviewer"])
+        self.assertEqual(["Reviewer"], updated["roles"])
+        self.assertEqual(2, rules.epoch)
+        on_change.assert_called_once_with("edit", updated)
 
     def test_remote_client_cannot_reach_rule_creation_with_browser_token(self):
         rules, _ = self.stores
