@@ -30,6 +30,7 @@ from schedules import ScheduleStore, parse_schedule_spec
 from router import Router, without_code
 from agents import AgentTrigger, PROPOSAL_WRITER_BASES
 from registry import RuntimeRegistry, sanitize_chat_id
+from role_labels import PRESET_ROLES, validate_role_label
 from session_store import SessionStore, validate_session_template
 from session_engine import SessionEngine
 from plugin_host import ASSET_PREFIX
@@ -539,6 +540,9 @@ def _install_security_middleware(token: str, cfg: dict):
                         {"error": f"forbidden: agent registration is restricted to local loopback. Source {client_ip} is not allowed."},
                         status_code=403,
                     )
+                origin = request.headers.get("origin")
+                if path == "/api/register" and origin and not _origin_allowed(origin, port):
+                    return JSONResponse({"error": "forbidden: origin not allowed"}, status_code=403)
                 return await call_next(request)
 
             # --- Origin check (blocks cross-origin / DNS-rebinding attacks) ---
@@ -3159,6 +3163,34 @@ async def get_rules_freshness():
     return JSONResponse(rules.agent_freshness())
 
 
+def _assign_startup_role(name: str, role: str) -> bool:
+    """Save the picker assignment and return whether its custom list changed."""
+    import mcp_bridge
+
+    previous = room_settings["custom_roles"]
+    lower = role.lower()
+    if lower in PRESET_ROLES or any(saved.lower() == lower for saved in previous):
+        mcp_bridge.set_role(name, role)
+        return False
+
+    room_settings["custom_roles"] = [*previous, role][-20:]
+    try:
+        _save_settings()
+    except OSError:
+        room_settings["custom_roles"] = previous
+        raise
+    try:
+        mcp_bridge.set_role(name, role)
+    except OSError:
+        room_settings["custom_roles"] = previous
+        try:
+            _save_settings()
+        except OSError:
+            log.exception("Failed to restore custom roles after startup assignment failed")
+        raise
+    return True
+
+
 @app.post("/api/register")
 async def register_agent(request: Request):
     """Wrapper calls this to register a new agent instance."""
@@ -3170,6 +3202,12 @@ async def register_agent(request: Request):
     label = body.get("label")
     if not base:
         return JSONResponse({"error": "base is required"}, status_code=400)
+    role = None
+    if "role" in body:
+        try:
+            role = validate_role_label(body["role"])
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
     if isinstance(body.get("name"), str) and body["name"].lower() == room_settings.get("username", "user").lower():
         return JSONResponse({"error": "That name is reserved for the human user"}, status_code=409)
     try:
@@ -3187,6 +3225,16 @@ async def register_agent(request: Request):
     import mcp_bridge
     for expired_name in result.pop("_expired", []):
         mcp_bridge.purge_identity(expired_name)
+    custom_roles_changed = False
+    if role is not None:
+        try:
+            custom_roles_changed = _assign_startup_role(result["name"], role)
+        except OSError:
+            log.exception("Could not save startup role for %s", result["name"])
+            registry.deregister(result["name"], identity_id=result["identity_id"])
+            return JSONResponse({"error": "Could not save startup role. Retry when storage is available."},
+                                status_code=503)
+        result["role"] = role
     with mcp_bridge._presence_lock:
         mcp_bridge._presence[result["name"]] = time.monotonic()
         if body.get("activity_known") is False:
@@ -3216,6 +3264,8 @@ async def register_agent(request: Request):
             "color": result.get("color", "#888"),
         })
         asyncio.run_coroutine_threadsafe(_broadcast(pending_event), _event_loop)
+    if custom_roles_changed:
+        await broadcast_settings()
     return JSONResponse(result)
 
 

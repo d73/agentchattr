@@ -37,7 +37,7 @@ class WrapperRoleArgsTests(unittest.TestCase):
 
 
 class WrapperRolePromptTests(unittest.TestCase):
-    def prompts(self, triggers, current_ids, saved_roles, **watcher_options):
+    def prompts(self, triggers, current_ids, saved_roles):
         wakes = iter(zip(current_ids, triggers, strict=True))
         current_id = "c2"
         inject = Mock()
@@ -52,41 +52,34 @@ class WrapperRolePromptTests(unittest.TestCase):
 
         with (
             patch.object(wrapper, "take_trigger", side_effect=take_trigger),
-            patch.object(wrapper, "_fetch_role", side_effect=lambda _, name: saved_roles.get(name, "")),
+            patch.object(wrapper, "_fetch_role", side_effect=lambda _, name: next(saved_roles).get(name, "")),
             patch.object(wrapper, "_fetch_active_rules", return_value=None),
             patch.object(wrapper.time, "sleep"),
             self.assertRaises(StopWatcher),
         ):
-            wrapper._queue_watcher(lambda: (current_id, Path("unused_queue.jsonl")), inject,
-                                   agent_name="c2", **watcher_options)
+            wrapper._queue_watcher(lambda: (current_id, Path("unused_queue.jsonl")), inject)
 
         return [call.args[0] for call in inject.call_args_list]
 
-    def test_launcher_role_applies_to_channel_and_job_prompts(self):
+    def test_saved_role_applies_to_first_channel_and_job_prompts(self):
         prompts = self.prompts(
-            [{"channel": "ops"}, {"job_id": 7}], ["c2", "renamed"],
-            {"codex": "Provider Role"}, launcher_role="Worker",
+            [{"channel": "ops"}, {"job_id": 7}], ["c2", "c2"],
+            iter([{"c2": "Worker"}] * 2),
         )
         self.assertIn("read #ops", prompts[0])
         self.assertIn("read job_id=7", prompts[1])
         for prompt in prompts:
             self.assertTrue(prompt.endswith("ROLE: Worker"), prompt)
 
-    def test_current_id_override_wins_and_launcher_role_beats_startup_id_after_rename(self):
+    def test_prompts_follow_picker_edit_and_clear_after_rename(self):
         prompts = self.prompts(
-            [{}, {}], ["renamed", "renamed-again"],
-            {"c2": "Startup Role", "renamed": "Current Role"}, launcher_role="Worker",
+            [{}, {"job_id": 7}, {}], ["c2", "renamed", "renamed"],
+            iter([
+                {"c2": "Worker"},
+                {"c2": "Worker", "renamed": "Edited"},
+                {"c2": "Worker", "codex": "Provider Role"},
+            ]),
         )
-        self.assertTrue(prompts[0].endswith("ROLE: Current Role"), prompts[0])
-        self.assertTrue(prompts[1].endswith("ROLE: Worker"), prompts[1])
-
-    def test_without_flag_keeps_saved_current_and_startup_id_lookup(self):
-        prompts = self.prompts(
-            [{}, {}], ["renamed", "renamed-again"],
-            {"c2": "Startup Role", "renamed": "Current Role", "codex": "Provider Role"},
-        )
-        self.assertTrue(prompts[0].endswith("ROLE: Current Role"), prompts[0])
-        self.assertTrue(prompts[1].endswith("ROLE: Startup Role"), prompts[1])
-
-        (prompt,) = self.prompts([{}], ["renamed"], {"codex": "Provider Role"})
-        self.assertNotIn("ROLE:", prompt)
+        self.assertTrue(prompts[0].endswith("ROLE: Worker"), prompts[0])
+        self.assertTrue(prompts[1].endswith("ROLE: Edited"), prompts[1])
+        self.assertNotIn("ROLE:", prompts[2])

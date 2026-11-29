@@ -28,6 +28,7 @@ from pathlib import Path
 
 from agents import take_trigger
 from registry import sanitize_chat_id
+from role_labels import validate_role_label
 
 ROOT = Path(__file__).parent
 
@@ -395,7 +396,8 @@ class NameInUseError(RuntimeError):
     """A requested identity is still held by another registration."""
 
 
-def _register_instance(server_port: int, base: str, label: str | None = None, name: str | None = None) -> dict:
+def _register_instance(server_port: int, base: str, label: str | None = None,
+                       name: str | None = None, *, role: str | None = None) -> dict:
     import urllib.error
     import urllib.request
 
@@ -407,6 +409,8 @@ def _register_instance(server_port: int, base: str, label: str | None = None, na
     registration = {"base": base, "label": label}
     if name is not None:
         registration["name"] = name
+    if role is not None:
+        registration["role"] = role
     if os.environ.get("TERMGRID_BRIDGE_PORT") or os.environ.get("TERMGRID_BRIDGE_TOKEN"):
         # Mark activity unknown before registration makes the instance visible.
         registration["activity_known"] = False
@@ -428,8 +432,13 @@ def _register_instance(server_port: int, base: str, label: str | None = None, na
         if exc.code == 409 and name is not None and detail == f"Name already in use: {name}":
             raise NameInUseError(detail) from exc
         raise RuntimeError(detail) from exc
-    if name is not None and result.get('name') != name:
-        # Older servers ignore the requested name. Do not launch under a different identity.
+    error = None
+    if name is not None and result.get("name") != name:
+        error = "Server did not assign the requested name"
+    elif role is not None and result.get("role") != role:
+        error = "Server did not apply the requested startup role"
+    if error:
+        # An older server may ignore registration fields it does not know.
         try:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{server_port}/api/deregister/{result['name']}",
@@ -437,17 +446,17 @@ def _register_instance(server_port: int, base: str, label: str | None = None, na
             urllib.request.urlopen(req, timeout=5).close()
         except Exception:
             pass
-        raise RuntimeError('Server did not assign the requested name; update and restart agentchattr')
+        raise RuntimeError(f"{error}; update and restart agentchattr")
     return result
 
 
-def _register_at_startup(server_port, base, label, name, timeout=40):
+def _register_at_startup(server_port, base, label, name, timeout=40, *, role=None):
     """Allow window-close grace, forced shutdown, and the identity lease to expire."""
     deadline = time.monotonic() + timeout
     announced = False
     while True:
         try:
-            return _register_instance(server_port, base, label, name)
+            return _register_instance(server_port, base, label, name, role=role)
         except NameInUseError:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -535,8 +544,8 @@ def _report_rule_sync(server_port: int, agent_name: str, epoch: int, token: str 
 
 
 def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = False, trigger_flag=None,
-                   server_port: int = 8300, agent_name: str = "", get_token_fn=None,
-                   refresh_interval: int = 10, get_identity_id_fn=None, launcher_role: str | None = None):
+                   server_port: int = 8300, get_token_fn=None, refresh_interval: int = 10,
+                   get_identity_id_fn=None):
     """Poll queue file and inject an MCP read task when triggered."""
     first_mention = True
     last_rules_epoch = 0  # 0 = unknown/cold start — will inject on first trigger
@@ -566,9 +575,7 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
 
                 # Use current identity (may have changed via rename)
                 current_name, _ = get_identity_fn()
-                role = _fetch_role(server_port, current_name) or launcher_role
-                if not role and current_name != agent_name:
-                    role = _fetch_role(server_port, agent_name)
+                role = _fetch_role(server_port, current_name)
                 if role:
                     prompt += f"\n\nROLE: {role}"
 
@@ -622,17 +629,17 @@ def _parse_wrapper_args(agent_names, argv=None):
     import argparse
 
     def role_label(value):
-        role = value.strip()
-        if not role or len(role) > 20 or value.splitlines() != [value]:
-            raise argparse.ArgumentTypeError("role must be a single line of 1 to 20 characters")
-        return role
+        try:
+            return validate_role_label(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
 
     parser = argparse.ArgumentParser(description="Agent wrapper with chat auto-trigger")
     parser.add_argument("agent", choices=agent_names, help=f"Agent to wrap ({', '.join(agent_names)})")
     parser.add_argument("--no-restart", action="store_true", help="Do not restart on exit")
     parser.add_argument("--label", type=str, default=None, help="Custom display label")
     parser.add_argument("--name", type=str, default=None, help="Requested name (converted to a lowercase chat ID)")
-    parser.add_argument("--role", type=role_label, metavar="ROLE", help="Default role for this wrapper process")
+    parser.add_argument("--role", type=role_label, metavar="ROLE", help="Set the agent's chat role on startup")
     # Per-project isolation flags (must match the server's flags so wrappers
     # launched separately connect to the right instance). Values are consumed
     # by apply_cli_overrides() above; listing here so --help shows them.
@@ -686,7 +693,7 @@ def main():
     needs_proxy = inject_mode in ("proxy_flag", "")
 
     try:
-        registration = _register_at_startup(server_port, agent, args.label, args.name)
+        registration = _register_at_startup(server_port, agent, args.label, args.name, role=args.role)
     except Exception as exc:
         print(f"  Registration failed ({exc}).")
         print("  Wrapper cannot continue without a registered identity.")
@@ -871,9 +878,9 @@ def main():
     _refresh_interval = 10  # default; overridden per-trigger by server settings
     watcher_kwargs = {
         "is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
-        "server_port": server_port, "agent_name": assigned_name,
+        "server_port": server_port,
         "get_token_fn": get_token, "refresh_interval": _refresh_interval,
-        "get_identity_id_fn": get_identity_id, "launcher_role": args.role,
+        "get_identity_id_fn": get_identity_id,
     }
 
     def start_watcher(inject_fn):
