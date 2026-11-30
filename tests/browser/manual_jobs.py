@@ -22,6 +22,9 @@ def check(page, url, screenshots):
               "status": "archived", "messages": [], "lifecycle": {
                   "core_id": "core.closed", "close_outcome": "completed", "version": 7,
               }}
+    long_title = "Verify that the title tooltip still shows every word when a job title is truncated in a narrow Jobs panel"
+    project = {"id": 39, "uid": "project-job", "title": long_title, "channel": "d8sleep", "status": "open"}
+    legacy = {"id": 41, "uid": "legacy-job", "title": "Imported job", "status": "open"}
     pending_request = {"id": "review-request", "status": "pending", "job_version": 7}
 
     def message(number, text, *, kind="chat", metadata=None, sender="Codex"):
@@ -49,7 +52,7 @@ def check(page, url, screenshots):
     def connect(socket):
         sockets.append(socket)
         send("agents", data={"codex": {"label": "Codex", "base": "codex", "state": "named"}})
-        send("jobs", data=[closed])
+        send("jobs", data=[closed, project, legacy])
         send("history", messages=[source, proposal, historical, ordinary])
         send("history_complete", has_more={})
 
@@ -133,6 +136,11 @@ def check(page, url, screenshots):
 
     detail.get_by_role("button", name="Back to Jobs").click()
     listing = page.locator("#jobs-list-view")
+    project_title = listing.locator('.job-card[data-id="39"] .job-title')
+    expect(project_title).to_have_text(f"39 #d8sleep: {long_title}")
+    expect(project_title).to_have_attribute("title", long_title)
+    assert project_title.evaluate("element => element.scrollWidth > element.clientWidth")
+    expect(listing.locator('.job-card[data-id="41"] .job-title')).to_have_text("41: Imported job")
     listing.locator(".jobs-group-header.archived").click()
     expect(listing.get_by_role("button", name=closed["title"])).to_be_visible()
     capture("jobs-list", listing)

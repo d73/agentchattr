@@ -104,8 +104,8 @@ test('status pills select across manual and plugin-presented Jobs while preservi
     const list = node();
     const ctx = vm.createContext({
         jobsData: [
-            { id: 1, title: 'Manual work <120', status: 'done', assignee: 'C1', channel: 'project', created_at: 1795856000 },
-            { id: 2, title: 'Plan', status: 'open', channel: 'coordination' },
+            { id: 1, title: 'Manual work "priority" <120', status: 'done', assignee: 'C1', channel: 'project', created_at: 1795856000 },
+            { id: 2, title: 'Plan', status: 'open', channel: 'coordination&ops' },
             { id: 3, title: 'Ready', status: 'open' },
             { id: 4, title: 'Cancelled', status: 'archived' },
         ],
@@ -118,12 +118,12 @@ test('status pills select across manual and plugin-presented Jobs while preservi
         + between(jobs, 'function renderJobsList', '// Job conversation view'), ctx);
     const jobCards = () => list.children.filter(group => group.className?.startsWith('jobs-group-items'))
         .flatMap(group => group.children[0].children);
-    const titleMarkup = cards => cards.map(card => card.innerHTML.match(/<span class="job-title">(.*)<\/span>/)?.[1]);
+    const titleMarkup = cards => cards.map(card => card.innerHTML.match(/<span class="job-title"[^>]*>(.*)<\/span>/)?.[1]);
     const expectedTitles = [
-        '<span class="job-id">1: </span>Manual work &lt;120',
-        '<span class="job-id">2: </span>Plan',
-        '<span class="job-id">3: </span>Ready',
-        '<span class="job-id">4: </span>Cancelled',
+        '<span class="job-id">1</span> <span class="job-channel">#project</span>: Manual work "priority" &lt;120',
+        '<span class="job-id">2</span> <span class="job-channel">#coordination&amp;ops</span>: Plan',
+        '<span class="job-id">3</span>: Ready',
+        '<span class="job-id">4</span>: Cancelled',
     ];
     ctx.renderJobsList();
     assert.deepEqual(titleMarkup(jobCards()), [expectedTitles[1], expectedTitles[2], expectedTitles[0], expectedTitles[3]]);
@@ -151,8 +151,8 @@ test('status pills select across manual and plugin-presented Jobs while preservi
     assert.ok(codingCards.every(card => card.innerHTML.includes('>Active coding</span>')));
     assert.match(codingCards[0].innerHTML, /job-card-footer[\s\S]*Assigned: C1/);
     assert.match(codingCards[0].innerHTML, /<time datetime=/);
-    assert.doesNotMatch(codingCards[0].innerHTML, /#project/);
-    assert.doesNotMatch(codingCards[1].innerHTML, /#coordination|job-card-footer/);
+    assert.match(codingCards[0].innerHTML, /title="Manual work &quot;priority&quot; &lt;120"/);
+    assert.doesNotMatch(codingCards[1].innerHTML, /job-card-footer/);
     const [cancelled] = list.children[list.children.indexOf(headers[4]) + 1].children[0].children;
     assert.equal(cancelled.draggable, false);
     assert.match(cancelled.innerHTML, />Done<\/span>/);
