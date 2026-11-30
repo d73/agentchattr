@@ -309,11 +309,14 @@ function renderRulesPanel() {
             });
 
             const displayStatus = normalize(d.status);
+            const rulePrefix = d.id != null
+                ? `<span class="rule-id-prefix">${window.escapeHtml(String(d.id))}: </span>`
+                : '';
 
             card.innerHTML = `
                 <div class="rule-card-header">
                     <span class="rule-status-dot ${displayStatus}"></span>
-                    <div class="rule-text">${window.escapeHtml(d.text || d.decision || '')}</div>
+                    <div class="rule-text">${rulePrefix}${window.escapeHtml(d.text || d.decision || '')}</div>
                 </div>
             `;
             if (d.roles?.length && (group.key !== 'active' || d.roles.length > 1)) {
