@@ -16,12 +16,18 @@ from job_reopen import ReopenConflict, create_request, record_decision
 
 log = logging.getLogger(__name__)
 
+MAX_JOB_BODY_LENGTH = 1000
+
 _PUBLIC_JOB_FIELDS = frozenset({
     "id", "uid", "type", "title", "body", "status", "lifecycle", "channel",
     "created_by", "assignee", "anchor_msg_id", "source_msg_id", "messages",
     "created_at", "updated_at", "sort_order", "proposal_writer", "proposal_author",
-    "proposal_author_identity", "lifecycle_events", "imported_lifecycle_events", "reopen_requests",
+    "proposal_author_identity", "lifecycle_events", "imported_lifecycle_events", "reopen_requests", "assignment",
 })
+
+
+class AssignmentConflict(ValueError):
+    """The Job no longer allows the requested assignment decision."""
 
 
 class JobStore:
@@ -154,6 +160,8 @@ class JobStore:
             public["lifecycle_events"] = deepcopy(job["lifecycle_events"])
         if "reopen_requests" in job:
             public["reopen_requests"] = deepcopy(job["reopen_requests"])
+        if "assignment" in job:
+            public["assignment"] = deepcopy(job["assignment"])
         if "imported_lifecycle_events" in job:
             public["imported_lifecycle_events"] = deepcopy(job["imported_lifecycle_events"])
         return public
@@ -260,7 +268,6 @@ class JobStore:
         ):
             raise ValueError("invalid archived Job lifecycle history")
         validate_lifecycle(lifecycle)
-        st = LEGACY_STATUS[lifecycle["core_id"]]
         with self._lock:
             if source_msg_id is not None:
                 for existing in self._jobs:
@@ -270,24 +277,9 @@ class JobStore:
                 for existing in self._jobs:
                     if existing.get("anchor_msg_id") == anchor_msg_id:
                         return self._snapshot(existing)
-            now = time.time()
-            a = {
-                "id": self._next_id,
-                "uid": uid or str(uuid.uuid4()),
-                "type": job_type,
-                "title": title.strip()[:120],
-                "body": (body or "").strip()[:1000],
-                "status": st,
-                "lifecycle": lifecycle,
-                "channel": channel,
-                "created_by": created_by,
-                "assignee": assignee or "",
-                "anchor_msg_id": anchor_msg_id,
-                "messages": [],
-                "created_at": created_at or now,
-                "updated_at": updated_at or now,
-                "sort_order": self._next_sort_order_locked(st),
-            }
+            a = self._new_job_locked(title, job_type, channel, created_by, lifecycle, uid=uid, body=body,
+                                     assignee=assignee, anchor_msg_id=anchor_msg_id,
+                                     created_at=created_at, updated_at=updated_at)
             if source_msg_id is not None:
                 a["source_msg_id"] = source_msg_id
             if proposal_writer is not None:
@@ -297,16 +289,176 @@ class JobStore:
                 a["proposal_author_identity"] = proposal_author_identity
             if archived_lifecycle_events:
                 a["imported_lifecycle_events"] = deepcopy(archived_lifecycle_events)
-            self._next_id += 1
-            self._jobs.append(a)
-            try:
-                self._save()
-            except OSError:
-                self._jobs.pop()
-                self._next_id -= 1
-                raise
+            self._save_new_job_locked(a)
             result = self._snapshot(a)
         self._fire("create", result)
+        return result
+
+    def _new_job_locked(self, title, job_type, channel, created_by, lifecycle, *, uid=None, body=None,
+                        assignee=None, anchor_msg_id=None, created_at=None, updated_at=None):
+        now = time.time()
+        status = LEGACY_STATUS[lifecycle["core_id"]]
+        return {
+            "id": self._next_id,
+            "uid": uid or str(uuid.uuid4()),
+            "type": job_type,
+            "title": title.strip()[:120],
+            "body": (body or "").strip()[:MAX_JOB_BODY_LENGTH],
+            "status": status,
+            "lifecycle": lifecycle,
+            "channel": channel,
+            "created_by": created_by,
+            "assignee": assignee or "",
+            "anchor_msg_id": anchor_msg_id,
+            "messages": [],
+            "created_at": created_at or now,
+            "updated_at": updated_at or now,
+            "sort_order": self._next_sort_order_locked(status),
+        }
+
+    def _save_new_job_locked(self, job):
+        self._next_id += 1
+        self._jobs.append(job)
+        try:
+            self._save()
+        except OSError:
+            self._jobs.pop()
+            self._next_id -= 1
+            raise
+
+    def assign(self, job_id: int | None, *, channel: str, assigned_by: str, assigned_by_identity_id: str,
+               assignee_identity_id: str, assignee_name: str, instructions: str,
+               title: str | None = None) -> dict | None:
+        """Create or reassign a creator-owned To Do Job with one bound invitation."""
+        if not all(isinstance(value, str) and value.strip() for value in
+                   (channel, assigned_by, assigned_by_identity_id, assignee_identity_id, assignee_name, instructions)):
+            raise ValueError("Job assignment fields must be nonempty text")
+        instructions = instructions.strip()
+        if len(instructions) > MAX_JOB_BODY_LENGTH:
+            raise ValueError(f"Job instructions are limited to {MAX_JOB_BODY_LENGTH} characters")
+        if job_id is None and (not isinstance(title, str) or not title.strip()):
+            raise ValueError("A title is required to create an assigned Job")
+        if job_id is not None and (type(job_id) is not int or job_id < 1 or title is not None):
+            raise ValueError("Specify either a Job ID or a title")
+
+        assignment = {"assignment_id": str(uuid.uuid4()), "assignee_identity_id": assignee_identity_id,
+                      "assignee_name": assignee_name, "state": "pending", "instructions": instructions,
+                      "assigned_by": assigned_by, "assigned_by_identity_id": assigned_by_identity_id,
+                      "dispatch_id": None}
+        with self._lock:
+            if job_id is None:
+                job = self._new_job_locked(title, "job", channel, assigned_by, new_lifecycle())
+            else:
+                job = self._assignment_job_locked(job_id, channel)
+                if job is None:
+                    return None
+                current = job.get("assignment")
+                if not current or current["assigned_by_identity_id"] != assigned_by_identity_id:
+                    raise AssignmentConflict("Only the verified Job creator can reassign it")
+                if job["lifecycle"]["core_id"] != TODO or current["state"] not in ("pending", "declined"):
+                    raise AssignmentConflict("Only pending or declined To Do assignments can be reassigned")
+                if (self._assignment_is_pending(job) and current["assignee_identity_id"] == assignee_identity_id
+                        and current["instructions"] == instructions):
+                    return self._snapshot(job)
+
+            assignment_id = assignment["assignment_id"]
+            invitation = self._assignment_message(
+                job, assignment, assignment_id,
+                f"You have been assigned this Job. Accept or decline assignment {assignment_id} for Job #{job['id']}.",
+            )
+            changes = {"assignment": assignment, "assignee": assignee_name, "updated_at": invitation["timestamp"],
+                       "messages": [*job["messages"], invitation]}
+            if job_id is None:
+                job.update(changes)
+                self._save_new_job_locked(job)
+            else:
+                self._save_job_update_locked(job, changes)
+            result = self._snapshot(job)
+        self._fire("create" if job_id is None else "update", result)
+        self._fire("message", {"job_id": result["id"], "message": dict(invitation, job_id=result["id"])})
+        return result
+
+    def accept(self, job_id: int, assignment_id: str, *, assignee_identity_id: str, channel: str) -> dict | None:
+        """Start the Job and append its work exactly once in the same write."""
+        return self._decide_assignment(job_id, assignment_id, assignee_identity_id, channel, "accepted")
+
+    def decline(self, job_id: int, assignment_id: str, *, assignee_identity_id: str, channel: str,
+                reason: str | None = None) -> dict | None:
+        """Keep the Job in To Do and close the current invitation."""
+        if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > MAX_JOB_BODY_LENGTH):
+            raise ValueError(f"Job decline reason must be at most {MAX_JOB_BODY_LENGTH} characters")
+        return self._decide_assignment(job_id, assignment_id, assignee_identity_id, channel, "declined",
+                                       (reason or "").strip() or None)
+
+    def pending_assignment_deliveries(self) -> list[dict]:
+        """Return the current invitations to wake on startup or reconnect."""
+        with self._lock:
+            return [
+                {"job_id": job["id"], "channel": job["channel"],
+                 "recipient_identity": job["assignment"]["assignee_identity_id"],
+                 "uid": job["assignment"]["assignment_id"]}
+                for job in self._jobs if self._assignment_is_pending(job)
+            ]
+
+    def _assignment_job_locked(self, job_id, channel):
+        return next((job for job in self._jobs if job["id"] == job_id and job["channel"] == channel), None)
+
+    @staticmethod
+    def _assignment_is_pending(job):
+        assignment = job.get("assignment") or {}
+        return (assignment.get("state") == "pending" and job["lifecycle"]["core_id"] == TODO
+                and job["assignee"] == assignment["assignee_name"])
+
+    @staticmethod
+    def _assignment_message(job, assignment, uid, text):
+        return {"id": len(job["messages"]), "uid": uid, "sender": assignment["assigned_by"],
+                "sender_identity": assignment["assigned_by_identity_id"], "text": text,
+                "time": time.strftime("%H:%M:%S"), "timestamp": time.time(), "attachments": [],
+                "recipient_identity": assignment["assignee_identity_id"]}
+
+    def _save_job_update_locked(self, job, changes):
+        previous = dict(job)
+        job.update(changes)
+        try:
+            self._save()
+        except OSError:
+            job.clear()
+            job.update(previous)
+            raise
+
+    def _decide_assignment(self, job_id, assignment_id, identity_id, channel, state, reason=None):
+        message = None
+        with self._lock:
+            job = self._assignment_job_locked(job_id, channel)
+            if job is None:
+                return None
+            current = job.get("assignment")
+            if not current or current["assignment_id"] != assignment_id or current.get("invalidated"):
+                raise AssignmentConflict("This Job assignment is no longer current")
+            if current["assignee_identity_id"] != identity_id:
+                raise AssignmentConflict("Only the assigned identity can decide this Job")
+            if current["state"] == state:
+                return self._snapshot(job)
+            if not self._assignment_is_pending(job):
+                raise AssignmentConflict("This Job assignment is no longer pending")
+
+            assignment = dict(current, state=state)
+            if state == "accepted":
+                dispatch_id = str(uuid.uuid4())
+                assignment["dispatch_id"] = dispatch_id
+                message = self._assignment_message(job, assignment, dispatch_id, assignment["instructions"])
+                updated = next_lifecycle(job["lifecycle"], "start", "assigned_agent")
+                result = self._commit_lifecycle_locked(
+                    job, updated, "start", identity_id, "assigned_agent", dispatch_id, None,
+                    changes={"assignment": assignment, "messages": [*job["messages"], message]},
+                )
+            else:
+                assignment["decline_reason"] = reason
+                self._save_job_update_locked(job, {"assignment": assignment, "updated_at": time.time()})
+                result = self._snapshot(job)
+        self._fire("update", result)
+        if message is not None:
+            self._fire("message", {"job_id": job_id, "message": dict(message, job_id=job_id)})
         return result
 
     def update_status(self, job_id: int, status: str, *, expected_status: str | None = None,
@@ -380,11 +532,12 @@ class JobStore:
         return result
 
     def _commit_lifecycle_locked(self, job, updated, event, actor, actor_kind,
-                                 operation_id, reason, approved_reopen=False, *, reopen_requests=None):
-        previous = dict(job)
+                                 operation_id, reason, approved_reopen=False, *, reopen_requests=None,
+                                 changes=None):
+        changes = dict(changes or {})
         status = LEGACY_STATUS[updated["core_id"]]
         if status != job["status"]:
-            job["sort_order"] = self._next_sort_order_locked(status)
+            changes["sort_order"] = self._next_sort_order_locked(status)
         now = time.time()
         record = {"operation_id": operation_id, "event": event, "actor": actor, "actor_kind": actor_kind,
                   "approved_reopen": approved_reopen,
@@ -396,15 +549,13 @@ class JobStore:
             source = approval["decisions"][-1].get("source")
             if source:
                 record["source"] = source
-            job["reopen_requests"] = reopen_requests
-        job.update(status=status, lifecycle=deepcopy(updated), updated_at=now,
-                   lifecycle_events=[*job.get("lifecycle_events", []), record])
-        try:
-            self._save()
-        except OSError:
-            job.clear()
-            job.update(previous)
-            raise
+            changes["reopen_requests"] = reopen_requests
+        if "assignment" not in changes and updated["core_id"] != TODO and self._assignment_is_pending(job):
+            changes["assignment"] = dict(job["assignment"], state="declined", invalidated=True,
+                                         decline_reason="Job status changed using manual controls")
+        changes.update(status=status, lifecycle=deepcopy(updated), updated_at=now,
+                       lifecycle_events=[*job.get("lifecycle_events", []), record])
+        self._save_job_update_locked(job, changes)
         return self._snapshot(job)
 
     def request_reopen(self, job_id, *, expected_uid, expected_version, requester, reason):
@@ -507,9 +658,11 @@ class JobStore:
         with self._lock:
             for a in self._jobs:
                 if a["id"] == job_id:
-                    a["assignee"] = assignee.strip()
-                    a["updated_at"] = time.time()
-                    self._save()
+                    changes = {"assignee": assignee.strip(), "updated_at": time.time()}
+                    if changes["assignee"] != a["assignee"] and self._assignment_is_pending(a):
+                        changes["assignment"] = dict(a["assignment"], state="declined", invalidated=True,
+                                                     decline_reason="Assignee changed using manual controls")
+                    self._save_job_update_locked(a, changes)
                     result = self._snapshot(a)
                     break
             else:
