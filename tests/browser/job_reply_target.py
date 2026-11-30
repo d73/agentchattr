@@ -62,6 +62,23 @@ def check_reply_target(page, url, screenshot):
     expect(thread.locator('.job-suggestion .job-msg-text')).to_have_text("@c1 Live addressed suggestion.")
     expect(thread.locator('.job-suggestion .mention')).to_have_text("@c1")
 
+    page.evaluate("""() => {
+        const saved = agentConfig;
+        try {
+            agentConfig = undefined;
+            appendJobMessage({
+                id: 6, sender: 'user', sender_kind: 'human', recipient_identity: 'unresolved-id',
+                text: 'Message before the agent list is available.'
+            });
+        } finally {
+            agentConfig = saved;
+        }
+    }""")
+    expect(thread.locator('[data-msg-id="6"] .job-msg-text')).to_have_text(
+        "Message before the agent list is available."
+    )
+    expect(thread.locator('[data-msg-id="6"] .mention')).to_have_count(0)
+
     pill = page.locator("#job-reply-target-btn")
     composer = page.locator(".job-message-box")
     draft = composer.locator("textarea")

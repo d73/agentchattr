@@ -1230,7 +1230,7 @@ function renderJobMessageText(msg, assignment) {
         if (assignment?.assignee_identity_id === msg.recipient_identity) {
             recipient = assignment.assignee_name;
         } else {
-            recipient = Object.keys(window.agentConfig).find(name =>
+            recipient = Object.keys(window.agentConfig || {}).find(name =>
                 window.agentConfig[name].identity_id === msg.recipient_identity);
         }
     }
