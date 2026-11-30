@@ -12,15 +12,15 @@ class ReopenConflict(ValueError):
 
 
 
-def delegate_role(config, instance):
-    """Authorize the exact active registrations configured as distinct delegates."""
+def delegate_role(config, name):
+    """Match a verified Leader's chat ID to a configured delegate role."""
     configured = config.get("job_approvals", {})
-    claude = configured.get("claude_identity_id")
-    agy = configured.get("agy_identity_id")
-    if (not isinstance(claude, str) or not claude or not isinstance(agy, str) or not agy
-            or claude == agy or not instance or instance.get("state") != "active"):
+    claude = configured.get("claude_name")
+    agy = configured.get("agy_name")
+    if (not isinstance(claude, str) or not claude.strip()
+            or not isinstance(agy, str) or not agy.strip() or claude == agy):
         return None
-    return {claude: "claude", agy: "agy"}.get(instance["identity_id"])
+    return {claude: "claude", agy: "agy"}.get(name)
 
 
 def create_request(*, request_id: str, job_uid: str, job_version: int,

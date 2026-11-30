@@ -602,6 +602,11 @@ def _install_security_middleware(token: str, cfg: dict):
 def configure(cfg: dict, session_token: str = ""):
     global store, rules, summaries, jobs, schedules, router, agents, registry, session_store, session_engine, config
     config = cfg
+    approvals = cfg.get("job_approvals", {})
+    obsolete = [key for key in ("claude_identity_id", "agy_identity_id") if key in approvals]
+    if obsolete:
+        log.warning("Ignoring obsolete [job_approvals] keys: %s", ", ".join(obsolete))
+
     # --- Security: store the session token and install middleware ---
     _install_security_middleware(session_token, cfg)
 

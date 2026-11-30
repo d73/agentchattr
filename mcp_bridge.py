@@ -1178,15 +1178,17 @@ def chat_summary(
 def chat_decide_job_reopen(job_id: int, job_uid: str, expected_version: int, request_id: str,
                            decision: str, ctx: Context | None = None) -> str:
     """Approve or decline a specific Job reopen as a configured delegate after its deadline."""
-    instance = _authenticated_instance(ctx)
-    role = delegate_role(config or {}, instance)
-    if not role or jobs is None:
+    actor = _assignment_actor(ctx)
+    if not actor or not _active_job_leader(actor) or jobs is None:
+        return "Error: a verified Job reopen delegate is required."
+    role = delegate_role(config or {}, actor["name"])
+    if not role:
         return "Error: a verified Job reopen delegate is required."
     if decision not in ("approve", "decline"):
         return "Error: decision must be approve or decline."
     try:
         result = jobs.decide_reopen(job_id, request_id, expected_uid=job_uid,
-                                    expected_version=expected_version, actor=instance["identity_id"],
+                                    expected_version=expected_version, actor=actor["identity_id"],
                                     role=role, decision=decision)
     except ReopenConflict as exc:
         return f"Error: {exc}"

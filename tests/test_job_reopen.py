@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import app
 import mcp_bridge
 from config_loader import load_config
-from job_reopen import ReopenConflict, REOPEN_WAIT_SECONDS, create_request, record_decision
+from job_reopen import ReopenConflict, REOPEN_WAIT_SECONDS, create_request, delegate_role, record_decision
 from jobs import JobStore
+from registry import RuntimeRegistry
 from store import MessageStore
 
 
@@ -64,6 +65,20 @@ class JobReopenPolicyTests(unittest.TestCase):
     def test_unconfigured_role_cannot_vote(self):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.decide("agent", "approve", self.deadline)
+
+    def test_delegate_names_must_both_be_nonempty_distinct_strings(self):
+        configurations = (
+            {}, {"claude_name": "technical"}, {"agy_name": "creative"},
+            {"claude_name": "technical", "agy_name": "technical"},
+            {"claude_name": "", "agy_name": "creative"},
+            {"claude_name": "technical", "agy_name": " "},
+            {"claude_name": "technical", "agy_name": 42},
+            {"claude_identity_id": "technical", "agy_identity_id": "creative"},
+        )
+        for approvals in configurations:
+            with self.subTest(approvals=approvals):
+                for name in ("technical", "creative"):
+                    self.assertIsNone(delegate_role({"job_approvals": approvals}, name))
 
 
 class JobReopenIntegrationTests(unittest.TestCase):
@@ -185,25 +200,78 @@ class JobReopenIntegrationTests(unittest.TestCase):
         vote = result["request"]["decisions"][-1]
         self.assertEqual((vote["actor"], vote["source"]), ("room-owner", "local-browser"))
 
-    def test_mcp_votes_require_exact_active_registration(self):
+    def test_mcp_votes_require_configured_name_and_active_leader_authority(self):
         request = self.request()
-        config = {"job_approvals": {"claude_identity_id": "allowed-one", "agy_identity_id": "allowed-two"}}
+        config = {"job_approvals": {"claude_name": "technical", "agy_name": "creative"}}
         args = (self.closed["id"], self.closed["uid"], self.scope["expected_version"], request["id"], "approve")
-        instance = {"name": "claude", "identity_id": "replacement", "state": "active"}
-        with patch.multiple(mcp_bridge, jobs=self.jobs, config=config), \
-                patch.object(mcp_bridge, "_authenticated_instance", return_value=instance), \
-                patch("jobs.time.time", return_value=request["delegate_after"]):
-            self.assertIn("verified", mcp_bridge.chat_decide_job_reopen(*args))
-            instance.update(name="renamed", identity_id="allowed-one")
-            self.assertEqual(json.loads(mcp_bridge.chat_decide_job_reopen(*args))["request"]["status"], "pending")
-            instance.update(name="unrelated-label", identity_id="allowed-two")
-            self.assertEqual(json.loads(mcp_bridge.chat_decide_job_reopen(*args))["request"]["status"], "approved")
+        registry = RuntimeRegistry(data_dir=str(self.root))
+        registry.seed({"codex": {}})
+        technical = registry.register("codex", requested_name="technical")
+        creative = registry.register("codex", requested_name="creative")
+        other = registry.register("codex", requested_name="other")
+
+        def vote(registration=None):
+            ctx = None
+            if registration:
+                ctx = Mock()
+                ctx.request_context.request.headers = {"authorization": f"Bearer {registration['token']}"}
+            return mcp_bridge.chat_decide_job_reopen(*args, ctx=ctx)
+
+        with (
+            patch.multiple(mcp_bridge, jobs=self.jobs, config=config, registry=registry,
+                           _roles={"technical": "Leader"}, _ROLES_FILE=None),
+            patch.object(mcp_bridge, "_touch_presence"),
+            patch("jobs.time.time", return_value=request["delegate_after"]),
+        ):
+            for registration in (creative, other):
+                mcp_bridge.set_role(registration["name"], "Leader",
+                                    registration=(registry, registration["identity_id"]))
+            for registration in (None, technical, other):
+                with self.subTest(registration=registration and registration["name"]):
+                    self.assertIn("verified", vote(registration))
+            registry.deregister("technical")
+            self.assertIn("verified", vote(technical))
+            replacement = registry.register("codex", requested_name="technical")
+            self.assertIn("verified", vote(replacement))
+            mcp_bridge.set_role("technical", "Leader", registration=(registry, replacement["identity_id"]))
+            pending = json.loads(vote(replacement))["request"]
+            self.assertEqual(pending["status"], "pending")
+            self.assertEqual(pending["decisions"][0]["actor"], replacement["identity_id"])
+            registry.deregister("technical", reclaimable=True)
+            self.assertIn("verified", vote(replacement))
+            approved = json.loads(vote(creative))["request"]
+            self.assertEqual(approved["approval_basis"], "delegates")
 
     def test_approval_configuration_is_local_only(self):
-        (self.root / "config.toml").write_text('[operator]\nidentity = "tracked"\n', encoding="utf-8")
+        (self.root / "config.toml").write_text(
+            '[operator]\nidentity = "tracked"\n[job_approvals]\nclaude_name = "tracked"\n', encoding="utf-8")
         self.assertNotIn("operator", load_config(self.root))
         self.assertNotIn("job_approvals", load_config(self.root))
         (self.root / "config.local.toml").write_text(
-            '[operator]\nidentity = "owner"\n[job_approvals]\nclaude_identity_id = "delegate"\n', encoding="utf-8")
-        self.assertEqual(load_config(self.root)["operator"], {"identity": "owner"})
-        self.assertEqual(load_config(self.root)["job_approvals"], {"claude_identity_id": "delegate"})
+            '[operator]\nidentity = "owner"\n[job_approvals]\nclaude_name = "technical"\nagy_name = "creative"\n',
+            encoding="utf-8")
+        config = load_config(self.root)
+        self.assertEqual(config["operator"], {"identity": "owner"})
+        self.assertEqual(config["job_approvals"], {"claude_name": "technical", "agy_name": "creative"})
+
+    def test_obsolete_ids_warn_once_at_startup_without_enabling_delegates(self):
+        (self.root / "config.toml").write_text("[server]\n", encoding="utf-8")
+        (self.root / "config.local.toml").write_text(
+            '[job_approvals]\nclaude_identity_id = "old-one"\nagy_identity_id = "old-two"\n', encoding="utf-8")
+        config = load_config(self.root)
+        config["server"]["data_dir"] = str(self.root)
+        state_names = ("store", "rules", "summaries", "jobs", "schedules", "router",
+                       "agents", "registry", "session_store", "session_engine", "config")
+        with (
+            patch.multiple(app, **{name: getattr(app, name) for name in state_names}),
+            patch.object(app, "_install_security_middleware"),
+            patch.object(app, "_load_settings"),
+            patch.object(app, "_load_hats"),
+            patch.object(app.threading, "Thread"),
+            self.assertLogs(app.log, "WARNING") as logs,
+        ):
+            app.configure(config)
+            self.assertIsInstance(app.jobs, JobStore)
+            self.assertIsNone(delegate_role(app.config, "old-one"))
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["Ignoring obsolete [job_approvals] keys: claude_identity_id, agy_identity_id"])
