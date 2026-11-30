@@ -42,7 +42,8 @@ test('Job cards distinguish current assignments, known-empty rows, and unavailab
             escapeHtml: value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
         },
     });
-    vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers'), ctx);
+    vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers')
+        + between(jobs, 'function getJobRecipientOptions', 'function _extractJobMentionTargets'), ctx);
     const update = ctx.registerJobPresentation('presentation-plugin', { 'active_coding': 'Coding', 'done': 'Done' });
     const job = { uid: 'current', id: 7, status: 'done' };
     const row = { id: 7, uid: 'current', stage: 'active_coding' };
@@ -53,7 +54,8 @@ test('Job cards distinguish current assignments, known-empty rows, and unavailab
     ];
     const chips = (card = job) => ctx.jobAssignmentChips(card, ctx.jobPresentation(card));
     const online = { kind: 'workflow-coordinator', pluginId: 'presentation-plugin', online: true };
-    assert.match(chips({ status: 'open', assignee: 'codex' }), /Assigned: Codex/);
+    assert.match(chips({ status: 'open', assignee: 'codex' }),
+        /<button[^>]*data-mention-target="codex"[^>]*>Assigned: Codex<\/button>/);
     assert.match(chips({ status: 'open' }), /Waiting for worker/);
     assert.match(chips(), /Waiting for worker/);
     update([{ ...row, uid: 'old', assignments: workers }], online);
@@ -96,7 +98,9 @@ test('status pills select across manual and plugin-presented Jobs while preservi
             addEventListener() {},
             setAttribute(name, value) { attributes.set(name, value); },
             getAttribute(name) { return attributes.get(name); },
-            querySelector(selector) { return children.find(child => child.className === selector.slice(1)); },
+            matches(selector) { return this.className?.split(' ').includes(selector.slice(1)) ?? false; },
+            querySelector(selector) { return children.find(child => child.matches(selector)); },
+            querySelectorAll(selector) { return children.filter(child => child.matches(selector)); },
             contains(child) { return children.includes(child); },
             focus() { document.activeElement = this; },
         };
@@ -115,10 +119,11 @@ test('status pills select across manual and plugin-presented Jobs while preservi
         window: { escapeHtml: value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') },
     });
     vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers')
+        + between(jobs, 'function getJobRecipientOptions', 'function _extractJobMentionTargets')
         + between(jobs, 'function renderJobsList', '// Job conversation view'), ctx);
     const jobCards = () => list.children.filter(group => group.className?.startsWith('jobs-group-items'))
         .flatMap(group => group.children[0].children);
-    const titleMarkup = cards => cards.map(card => card.innerHTML.match(/<span class="job-title"[^>]*>(.*)<\/span>/)?.[1]);
+    const titleMarkup = cards => cards.map(card => card.innerHTML.match(/<button[^>]*class="job-title job-open"[^>]*>(.*?)<\/button>/)?.[1]);
     const expectedTitles = [
         '<span class="job-id">1</span> <span class="job-channel">#project</span>: Manual work "priority" &lt;120',
         '<span class="job-id">2</span> <span class="job-channel">#coordination&amp;ops</span>: Plan',
