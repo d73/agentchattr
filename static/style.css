@@ -2402,6 +2402,13 @@ button.rule-role-chip:hover { color: var(--text); }
     flex: 1;
 }
 
+.rule-id-prefix {
+    color: var(--text-dim);
+    font-family: Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
 .rule-actions {
     display: flex;
     align-items: center;
