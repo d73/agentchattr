@@ -818,6 +818,8 @@ def configure(cfg: dict, session_token: str = ""):
             except OSError:
                 log.exception("Could not dispatch pending proposal requests")
 
+            agents.dispatch_job_invitations(jobs)
+
     threading.Thread(target=_background_checks, daemon=True).start()
 
     # --- Schedule runner: fires due scheduled prompts every 30s ---
@@ -1522,6 +1524,8 @@ def _on_registry_change():
             # Only include active instances in routing (pending ones are inert).
             instance_names = registry.get_active_names()
             router.update_agents(base_names + instance_names)
+    if agents is not None and jobs is not None:
+        agents.dispatch_job_invitations(jobs)
     # Broadcast to WebSocket clients
     if _event_loop:
         asyncio.run_coroutine_threadsafe(broadcast_agents(), _event_loop)

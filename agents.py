@@ -109,6 +109,32 @@ class AgentTrigger:
         self._proposal_queue = self._data_dir / "proposal_writer_queue"
         self._proposal_lock = threading.Lock()
         self._proposal_dispatch_at: dict[str, float] = {}
+        self._job_invitation_lock = threading.Lock()
+        self._job_invitation_wakes: set[str] = set()
+
+    def dispatch_job_invitations(self, jobs):
+        """Wake idle recipients once per connection while their invitation is pending."""
+        from mcp_bridge import is_active, is_needs_input, is_online
+
+        with self._job_invitation_lock:
+            deliveries = jobs.pending_assignment_deliveries()
+            self._job_invitation_wakes.intersection_update(entry["uid"] for entry in deliveries)
+            for entry in deliveries:
+                uid = entry["uid"]
+                identity = entry["recipient_identity"]
+                instance = self._registry.get_active_instance_by_identity(identity)
+                if instance is None or not is_online(instance["name"]):
+                    self._job_invitation_wakes.discard(uid)
+                    continue
+                name = instance["name"]
+                if uid in self._job_invitation_wakes or is_active(name) or is_needs_input(name):
+                    continue
+                try:
+                    self.trigger_sync(name, channel=entry["channel"], job_id=entry["job_id"], identity_id=identity)
+                except OSError:
+                    log.exception("Could not queue Job #%s invitation; will retry", entry["job_id"])
+                    continue
+                self._job_invitation_wakes.add(uid)
 
     def queue_proposal_writer(self, *, base: str, channel: str, prompt: str, source_msg_id: int) -> bool:
         """Persist a manual proposal request and return whether it was dispatched now."""

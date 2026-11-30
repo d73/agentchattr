@@ -14,6 +14,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import Context, FastMCP
 from atomic_io import atomic_write_text
+from job_lifecycle import TODO
 from job_reopen import ReopenConflict, delegate_role
 
 from attachment_storage import copy_image_attachment
@@ -128,6 +129,9 @@ _MCP_INSTRUCTIONS = (
     "That read returns a header entry first, including the job title and body, followed by the thread messages. "
     "Then use chat_send(job_id=N, message='...') to reply within it. "
     "Job conversations are separate from the main timeline — your response should go to the job, not the channel.\n\n"
+    "If a Job header includes a pending assignment for your authenticated identity, call job_accept or job_decline "
+    "with its job_id and assignment_id. Acceptance sets the Job to Active and returns the instructions. "
+    "Begin the work in that Job thread. A verified registered agent can create and assign a Job using job_assign.\n\n"
     "CRITICAL — Proposing Jobs:\n"
     "Agents must ONLY propose jobs using chat_propose_job when explicitly asked by the user, OR when the request is a clearly 'scoped task'. "
     "A task is scoped if it has: 1) Concrete outcome, 2) Specific boundary, 3) Clear done criteria, 4) Explicit owner/intention, and 5) Appropriate size. "
@@ -403,8 +407,8 @@ def chat_propose_job(
     source_msg_id: int | None = None,
 ) -> str:
     """Propose a job for human approval. Posts a proposal card in the timeline.
-    The human can Accept (creates the job) or Dismiss. Agents must NOT create jobs
-    directly — always propose and let the human decide.
+    The human can Accept (creates the job) or Dismiss. Direct assignment is
+    available separately to authenticated agents.
 
     Args:
         title: Short job title (max 80 chars)
@@ -682,7 +686,7 @@ def chat_read(
     - Pass channel to filter by channel name (default: all channels).
     - Pass job_id to read a specific job. Job reads return a header entry first,
       including title and body, followed by the thread messages."""
-    sender, err = _resolve_tool_identity(sender, ctx, field_name="sender", required=False)
+    sender, authenticated, err = _resolve_tool_actor(sender, ctx, field_name="sender")
     if err:
         return err
 
@@ -719,14 +723,19 @@ def chat_read(
             "assignee": job.get("assignee", ""),
             "anchor_msg_id": job.get("anchor_msg_id"),
         }]
-        authenticated = _authenticated_instance(ctx)
         caller_identity = authenticated["identity_id"] if authenticated else None
+        assignment = job.get("assignment")
+        if (assignment and caller_identity == assignment["assignee_identity_id"]
+                and assignment["state"] == "pending" and job["lifecycle"]["core_id"] == TODO
+                and job["assignee"] == assignment["assignee_name"]):
+            out[0]["assignment"] = {key: assignment[key] for key in ("assignment_id", "state")}
         if job.get("reopen_requests"):
             out[0]["reopen_requests"] = job["reopen_requests"]
         for m in msgs:
-            if (m.get("recipient_identity") and m.get("recipient_identity") != caller_identity
-                    and m.get("sender") != sender):
-                continue
+            if m.get("recipient_identity") and m["recipient_identity"] != caller_identity:
+                sender_identity = m.get("sender_identity")
+                if not (sender_identity == caller_identity if sender_identity else m["sender"] == sender):
+                    continue
             entry = {"id": m["id"], "sender": m["sender"], "text": m["text"],
                      "time": m.get("time", ""), "job_id": job_id}
             if m.get("sender_identity"):
@@ -1092,10 +1101,111 @@ def chat_decide_job_reopen(job_id: int, job_uid: str, expected_version: int, req
     return json.dumps(result)
 
 
+def _assignment_actor(ctx):
+    instance = _authenticated_instance(ctx)
+    if instance and instance["state"] == "active":
+        _touch_presence(instance["name"])
+        return instance
+    return None
+
+
+def _assignment_channel(job_id, channel):
+    if job_id is None:
+        channel = channel or "general"
+        if channel not in (room_settings or {}).get("channels", ["general"]):
+            raise ValueError("Unknown channel for the new Job.")
+        return channel
+    if type(job_id) is not int or job_id <= 0:
+        raise ValueError("job_id must be a positive integer.")
+    if channel is not None:
+        return channel
+    job = jobs.get(job_id)
+    if job is None:
+        raise ValueError("Job not found.")
+    return job["channel"]
+
+
+def _assignment_result(job, *, include_work=False):
+    if job is None:
+        return "Error: Job not found in this channel."
+    assignment = job["assignment"]
+    result = {"job_id": job["id"], "job_uid": job["uid"], "channel": job["channel"],
+              "title": job["title"], "status": job["lifecycle"]["core_id"],
+              "assignment_id": assignment["assignment_id"], "state": assignment["state"],
+              "assignee": assignment["assignee_name"]}
+    if include_work:
+        result.update(dispatch_id=assignment["dispatch_id"], instructions=assignment["instructions"])
+    return json.dumps(result, ensure_ascii=False)
+
+
+def job_assign(assignee: str, instructions: str, job_id: int | None = None,
+               title: str | None = None, channel: str | None = None, ctx: Context | None = None) -> str:
+    """Create and assign a Job by title, or reassign your own To Do Job.
+
+    Use the worker's exact registered chat ID. Supply either job_id or title.
+    A new Job defaults to general. An existing Job uses its channel unless specified.
+    """
+    actor = _assignment_actor(ctx)
+    if not actor:
+        return "Error: an authenticated registered agent is required to assign a Job."
+    if jobs is None:
+        return "Error: the Job store is unavailable."
+    if (job_id is None) == (title is None) or (title is not None and not title.strip()):
+        return "Error: supply exactly one job_id or non-empty title."
+    recipient = registry.get_instance(assignee.strip(), include_reclaimable=True)
+    if not recipient or recipient["state"] != "active":
+        return "Error: assignee must be an exact registered agent chat ID."
+    try:
+        job = jobs.assign(job_id, channel=_assignment_channel(job_id, channel),
+                          assigned_by=actor["name"], assigned_by_identity_id=actor["identity_id"],
+                          assignee_identity_id=recipient["identity_id"], assignee_name=recipient["name"],
+                          instructions=instructions, title=title)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except OSError:
+        log.exception("Could not persist Job assignment")
+        return "Error: the Job assignment could not be saved."
+    if job is not None and agents is not None:
+        agents.dispatch_job_invitations(jobs)
+    return _assignment_result(job)
+
+
+def _decide_assignment(job_id, assignment_id, channel, ctx, *, accept, reason=None):
+    actor = _assignment_actor(ctx)
+    if not actor:
+        return "Error: an authenticated Job assignee is required."
+    if jobs is None:
+        return "Error: the Job store is unavailable."
+    try:
+        channel = _assignment_channel(job_id, channel)
+        if accept:
+            job = jobs.accept(job_id, assignment_id, channel=channel, assignee_identity_id=actor["identity_id"])
+        else:
+            job = jobs.decline(job_id, assignment_id, channel=channel, assignee_identity_id=actor["identity_id"],
+                               reason=reason)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except OSError:
+        log.exception("Could not persist Job assignment decision")
+        return "Error: the Job assignment decision could not be saved."
+    return _assignment_result(job, include_work=accept)
+
+
+def job_accept(job_id: int, assignment_id: str, channel: str | None = None, ctx: Context | None = None) -> str:
+    """Accept your current assignment, set the Job Active, and return the committed work."""
+    return _decide_assignment(job_id, assignment_id, channel, ctx, accept=True)
+
+
+def job_decline(job_id: int, assignment_id: str, reason: str | None = None,
+                channel: str | None = None, ctx: Context | None = None) -> str:
+    """Decline your current assignment and leave the Job in To Do for reassignment."""
+    return _decide_assignment(job_id, assignment_id, channel, ctx, accept=False, reason=reason)
+
+
 _ALL_TOOLS = [
     chat_send, chat_read, chat_resync, chat_join, chat_who, chat_rules, chat_decision,
     chat_channels, chat_set_hat, chat_claim, chat_summary, chat_propose_job,
-    chat_decide_job_reopen,
+    chat_decide_job_reopen, job_assign, job_accept, job_decline,
 ]
 
 
