@@ -206,6 +206,9 @@ class RuntimeRegistry:
                 ):
                     damaged = True
                     continue
+                if "identity_id" in d and (not isinstance(d["identity_id"], str) or not d["identity_id"]):
+                    damaged = True
+                    continue
                 try:
                     self._reclaimable[n] = _inst_from_dict(d)
                 except (KeyError, TypeError, ValueError, OverflowError):
@@ -501,6 +504,13 @@ class RuntimeRegistry:
     def get_identity_ids(self) -> set[str]:
         with self._lock:
             return {inst.identity_id for inst in (*self._instances.values(), *self._reclaimable.values())}
+
+    def get_identity_snapshot(self) -> tuple[set[str], set[str]]:
+        """Return active and known registration IDs from the same registry state."""
+        with self._lock:
+            active = {inst.identity_id for inst in self._instances.values() if inst.state == "active"}
+            known = {inst.identity_id for inst in (*self._instances.values(), *self._reclaimable.values())}
+            return active, known
 
     def get_active_names(self) -> list[str]:
         with self._lock:

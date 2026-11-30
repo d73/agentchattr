@@ -16,6 +16,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from atomic_io import atomic_write_text
 from job_lifecycle import TODO
 from job_reopen import ReopenConflict, delegate_role
+from jobs import job_leader_approval_status
 
 from attachment_storage import copy_image_attachment
 
@@ -1240,8 +1241,9 @@ def job_close(job_id: int, expected_version: int, note: str | None = None,
     if jobs is None:
         return "Error: the Job store is unavailable."
     try:
+        effective, _, _ = job_leader_approval_status(config or {}, registry)
         job = jobs.close_assigned(job_id, channel=_assignment_channel(job_id, channel), actor=actor,
-                                  config=config or {}, expected_version=expected_version, note=note)
+                                  effective_leader_ids=effective, expected_version=expected_version, note=note)
     except ValueError as exc:
         return f"Error: {exc}"
     except OSError:
@@ -1263,7 +1265,8 @@ def job_set_waiting_on(job_id: int, waiting_on: str | None, ctx: Context | None 
     if jobs is None:
         return "Error: the Job store is unavailable."
     try:
-        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor, config=config or {})
+        effective, _, _ = job_leader_approval_status(config or {}, registry)
+        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor, effective_leader_ids=effective)
     except ValueError as exc:
         return f"Error: {exc}"
     except OSError:

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import mcp_bridge as bridge
 from config_loader import load_config
 from job_lifecycle import ACTIVE, CLOSED, TODO, new_lifecycle, next_lifecycle
-from jobs import JobStore
+from jobs import JobStore, job_leader_approval_status
 from registry import RuntimeRegistry
 
 
@@ -116,6 +116,70 @@ class JobCloseMcpTests(unittest.TestCase):
             self.assertIn("authenticated", self.close(active))
         self.registry.deregister(self.leader["name"])
         self.assertIn("authenticated", self.close(active))
+
+    def test_effective_approvals_follow_restart_reconnect_and_supersession(self):
+        leader_id, other_id = self.identities
+        job = self.start()
+        registry = RuntimeRegistry(self.root)
+        registry.seed({"codex": {}})
+        with patch.object(bridge, "registry", registry):
+            self.assertEqual(job_leader_approval_status(self.config, registry),
+                             (set(), {leader_id, other_id}, set()))
+            self.assertIsNone(registry.resolve_token("unknown"))
+            self.assertEqual(registry.resolve_token(self.leader["token"])["identity_id"], leader_id)
+            self.assertEqual(job_leader_approval_status(self.config, registry),
+                             ({leader_id}, {other_id}, set()))
+            self.assertEqual(json.loads(self.waiting(job, self.leader, "Derek"))["waiting_on"], "Derek")
+
+            registry.deregister(self.leader["name"], reclaimable=True)
+            self.assertEqual(job_leader_approval_status(self.config, registry),
+                             (set(), {leader_id, other_id}, set()))
+            replacement = registry.register("codex", requested_name=self.leader["name"])
+            self.assertNotEqual(replacement["identity_id"], leader_id)
+            self.assertEqual(job_leader_approval_status(self.config, registry),
+                             (set(), {other_id}, {leader_id}))
+            self.assertIn("authenticated", self.close(job))
+            self.assertIn("authenticated", self.waiting(job, self.leader, None))
+
+            for approves_replacement in (False, True):
+                with self.subTest(approves_replacement=approves_replacement):
+                    if approves_replacement:
+                        self.identities.append(replacement["identity_id"])
+                    self.assertIn("re-registered assigning identity", self.close(job, replacement))
+                    self.assertIn("re-registered assigning identity", self.waiting(job, replacement, None))
+
+    def test_both_tools_recheck_registration_after_authentication(self):
+        job = self.start()
+        with patch.object(bridge, "_touch_presence",
+                          side_effect=lambda name: self.registry.deregister(name, reclaimable=True)):
+            self.assertIn("active registration", self.close(job))
+            self.assertIn("active registration", self.waiting(job, self.leader, "Derek"))
+        self.assertEqual(self.jobs.get(job["id"]), job)
+        self.assertEqual(json.loads(self.waiting(job, self.worker, "Derek"))["waiting_on"], "Derek")
+
+    def test_registry_recovery_preserves_local_approvals_and_denies_retired_credentials(self):
+        job = self.start()
+        path = self.root / "registry.json"
+        damaged = b'{"instances":'
+        path.write_bytes(damaged)
+        (self.root / "config.toml").write_text("", encoding="utf-8")
+        local = self.root / "config.local.toml"
+        local.write_text(f'[operator]\nidentity = "local-operator"\n[job_leaders]\n'
+                         f'identity_ids = ["{self.leader["identity_id"]}"]\n', encoding="utf-8")
+        config_before = local.read_bytes()
+        with self.assertLogs("atomic_io", "WARNING"):
+            registry = RuntimeRegistry(self.root)
+        recovered_config = load_config(self.root)
+        self.assertEqual(recovered_config["operator"]["identity"], "local-operator")
+        self.assertEqual(local.read_bytes(), config_before)
+        backup, = path.parent.glob("registry.json.corrupt-*")
+        self.assertEqual(backup.read_bytes(), damaged)
+        self.assertEqual(job_leader_approval_status(recovered_config, registry),
+                         (set(), set(), {self.leader["identity_id"]}))
+        with patch.object(bridge, "config", recovered_config), patch.object(bridge, "registry", registry):
+            self.assertIn("authenticated", self.close(job))
+            self.assertIn("authenticated", self.waiting(job, self.leader, "Derek"))
+        self.assertEqual(self.jobs.get(job["id"]), job)
 
     def test_reassignment_retains_the_original_assigning_leader(self):
         pending = self.assign()

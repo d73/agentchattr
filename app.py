@@ -24,7 +24,7 @@ from attachment_storage import DEFAULT_IMAGE_LIMIT_MB, IMAGE_UPLOAD_EXTS, image_
 from store import MessageStore
 from rules import RuleStore
 from summaries import SummaryStore
-from jobs import JobStore, normalize_waiting_on
+from jobs import JobStore, job_leader_approval_status, normalize_waiting_on
 from job_reopen import ReopenConflict
 from schedules import ScheduleStore, parse_schedule_spec
 from router import Router
@@ -644,6 +644,11 @@ def configure(cfg: dict, session_token: str = ""):
     # Registry: single source of truth for all live agent state
     registry = RuntimeRegistry(data_dir=data_dir)
     registry.seed(cfg.get("agents", {}))
+    _, awaiting_auth, missing = job_leader_approval_status(cfg, registry)
+    if awaiting_auth:
+        log.warning("Job leader approvals awaiting verified reconnect: %r", sorted(awaiting_auth))
+    if missing:
+        log.warning("Job leader approvals missing from the registry: %r. Check config.local.toml.", sorted(missing))
     registry.on_change(_on_registry_change)
 
     # Router starts with base agent names (backward compat for direct MCP users),
