@@ -174,9 +174,10 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
             self.assertIn(summary, message["text"])
             self.assertIn(f"message #{posted_spec['id']}", message["text"])
 
-    def test_configured_assigning_leader_updates_waiting_on_and_closes_through_mcp(self):
+    def test_approved_leader_closes_another_leaders_job_through_mcp(self):
         server = self.start_assignment_server()
         leader = self.register("close-leader")
+        closer = self.register("other-close-leader")
         worker = self.register("close-worker")
         invitation = self.job("job_assign", leader, title="Close fixture", assignee=worker["name"],
                               instructions="Complete the fixture.")
@@ -185,9 +186,11 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         retired = self.register("retired-leader")
         self.post(f"/api/deregister/{retired['name']}", agent=retired)
         self.stop_server(server)
-        self.start_assignment_server(leader_ids=[leader["identity_id"], retired["identity_id"]])
+        self.start_assignment_server(leader_ids=[leader["identity_id"], closer["identity_id"],
+                                                retired["identity_id"]])
         log = (self.temp / f"{self.data.name}.log").read_text(encoding="utf-8")
-        self.assertIn(f"Job leader approvals awaiting verified reconnect: {[leader['identity_id']]!r}", log)
+        awaiting = sorted([leader["identity_id"], closer["identity_id"]])
+        self.assertIn(f"Job leader approvals awaiting verified reconnect: {awaiting!r}", log)
         self.assertIn(f"Job leader approvals missing from the registry: {[retired['identity_id']]!r}", log)
         self.assertNotIn(leader["token"], log)
         self.assertNotIn(retired["token"], log)
@@ -197,12 +200,17 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         self.assertEqual(self.job("job_set_waiting_on", leader, job_id=job_id, waiting_on="Derek")["waiting_on"],
                          "Derek")
         self.assertEqual(self.job_request("GET", route)["waiting_on"], "Derek")
-        closed = self.job("job_close", leader, job_id=job_id, expected_version=header["lifecycle"]["version"])
-        self.assertEqual((closed["status"], closed["closed_by"]), ("core.closed", leader["name"]))
+        self.rejected("job_set_waiting_on", closer, job_id=job_id, waiting_on=None)
+        close_args = {"job_id": job_id, "expected_version": header["lifecycle"]["version"]}
+        self.rejected("job_close", closer, channel="different-channel", **close_args)
+        closed = self.job("job_close", closer, channel=header["channel"], **close_args)
+        self.assertEqual((closed["status"], closed["closed_by"]), ("core.closed", closer["name"]))
+        self.assertEqual(self.job("job_close", closer, **close_args), closed)
         stored = self.job_request("GET", route)
         self.assertEqual(stored["lifecycle"]["close_outcome"], "completed")
         self.assertIsNone(stored["waiting_on"])
-        self.assertEqual(stored["messages"][-1]["sender_identity"], leader["identity_id"])
+        self.assertEqual(stored["messages"][-1]["sender_identity"], closer["identity_id"])
+        self.assertEqual(stored["lifecycle_events"][-1]["actor_kind"], "job_leader")
 
     def test_verified_roles_can_assign_but_reused_names_do_not_inherit_authority(self):
         self.start_assignment_server()

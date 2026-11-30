@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from attachment_storage import upload_references
-from job_lifecycle import ACTIVE, CLOSED, LEGACY_STATUS, TODO, core_status
+from job_lifecycle import ACTIVE, AGENT_CLOSE_KINDS, CLOSED, LEGACY_STATUS, TODO, core_status
 from job_lifecycle import new_lifecycle, next_lifecycle, read_lifecycle, validate_lifecycle
 from job_reopen import ReopenConflict, create_request, record_decision
 from rotation import DAY, archive_records, archived_attachment_messages, archived_id, recover_rotation
@@ -702,35 +702,43 @@ class JobStore:
         self._fire("update", result)
         return result
 
-    def close_assigned(self, job_id: int, *, channel: str, actor: dict, effective_leader_ids: set[str],
-                       expected_version: int, note: str | None = None) -> dict | None:
-        """Close one activation as its assigning leader and persist the audit and note together."""
+    def close_as_leader(self, job_id: int, *, channel: str | None, actor: dict, effective_leader_ids: set[str],
+                        expected_version: int, note: str | None = None) -> dict | None:
+        """Let an approved leader complete one activation, with its audit and note in the same write."""
+        identity_id = actor["identity_id"]
+        if identity_id not in effective_leader_ids:
+            raise AssignmentConflict("An active registration enabled in job_leaders.identity_ids is required; ask Derek.")
+        if type(job_id) is not int or job_id <= 0:
+            raise ValueError("job_id must be a positive integer.")
         if type(expected_version) is not int or expected_version < 0:
             raise ValueError("expected_version must be a non-negative integer.")
         if note is not None and (not isinstance(note, str) or len(note.strip()) > 500):
             raise ValueError("Job close note must be at most 500 characters.")
         note = (note or "").strip() or None
         with self._lock:
-            job = self._assignment_job_locked(job_id, channel)
+            job = next((item for item in self._jobs
+                        if item["id"] == job_id and (channel is None or item["channel"] == channel)), None)
             if job is None:
                 return None
-            authorize_assigning_leader(job, actor, effective_leader_ids)
             lifecycle = job["lifecycle"]
-            identity_id = actor["identity_id"]
             operation_id = f"close:{job['uid']}:{expected_version}"
             if lifecycle["core_id"] == CLOSED:
                 last_event = job["lifecycle_events"][-1] if job.get("lifecycle_events") else {}
                 if (last_event.get("operation_id") == operation_id and last_event.get("event") == "complete"
-                        and last_event.get("actor_kind") == "assigning_agent" and last_event.get("actor") == identity_id
+                        and last_event.get("actor_kind") in AGENT_CLOSE_KINDS and last_event.get("actor") == identity_id
                         and last_event.get("before", {}).get("version") == expected_version):
                     return self._snapshot(job)
                 raise AssignmentConflict("already closed")
             if lifecycle["version"] != expected_version:
                 raise AssignmentConflict(f"Job changed since version {expected_version}; re-read it and call again")
-            if lifecycle["core_id"] != ACTIVE or job["assignment"].get("state") == "pending":
+            assignment = job.get("assignment") or {}
+            if lifecycle["core_id"] != ACTIVE or assignment.get("state") == "pending":
                 raise AssignmentConflict("Only Active Jobs without a pending assignment can be closed through MCP.")
 
-            updated = next_lifecycle(lifecycle, "complete", "assigning_agent")
+            is_assigner = assignment.get("assigned_by_identity_id") == identity_id
+            actor_kind = "assigning_agent" if is_assigner else "job_leader"
+            waiting_role = "assigning_leader" if is_assigner else "job_leader"
+            updated = next_lifecycle(lifecycle, "complete", actor_kind)
             now = time.time()
             name = actor["name"]
             text = f"Closed as completed by {name}."
@@ -740,10 +748,10 @@ class JobStore:
                        "sender_identity": identity_id, "text": text, "time": time.strftime("%H:%M:%S"),
                        "timestamp": now, "attachments": []}
             result = self._commit_lifecycle_locked(
-                job, updated, "complete", identity_id, "assigning_agent", operation_id, note,
+                job, updated, "complete", identity_id, actor_kind, operation_id, note,
                 actor_name=name, changes={
                     "waiting_on": None,
-                    "waiting_on_events": _waiting_on_history(job, None, actor, "assigning_leader", now),
+                    "waiting_on_events": _waiting_on_history(job, None, actor, waiting_role, now),
                     "messages": [*job["messages"], message],
                 },
             )
