@@ -310,9 +310,12 @@ def get_activity_checker(pid_holder, agent_name="unknown", trigger_flag=None):
     # only screen change is a spinner/timer (< MIN_CHANGED_CELLS). Only the live
     # bottom of the screen counts, so quoted history can't pin us active.
     _needs_input = [False]
+    ready = False
     patterns = PatternStore(agent_name)
 
     def check():
+        nonlocal ready
+        ready = False
         # External trigger: queue watcher injected a message → force active
         triggered = False
         if trigger_flag is not None and trigger_flag[0]:
@@ -385,6 +388,7 @@ def get_activity_checker(pid_holder, agent_name="unknown", trigger_flag=None):
             _is_active[0] = False
             return False
         if done_marker and not triggered:
+            ready = True
             _consecutive_idle[0] = IDLE_COOLDOWN
             _is_active[0] = False
             return False
@@ -402,6 +406,7 @@ def get_activity_checker(pid_holder, agent_name="unknown", trigger_flag=None):
         return _is_active[0]
 
     check.needs_input = lambda: _needs_input[0]
+    check.input_ready = lambda: ready
     return check
 
 

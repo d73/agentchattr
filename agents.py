@@ -8,6 +8,7 @@ import time
 import uuid
 
 from atomic_io import atomic_write_text
+from mention_recovery import MentionRecovery
 
 log = logging.getLogger(__name__)
 PROPOSAL_WRITER_BASES = ("antigravity", "claude", "codex")
@@ -37,14 +38,20 @@ def _take_spooled_trigger(queue: Path, default_kind: str | None = None) -> str |
             continue
         key = _wake_key(payload, default_kind) if default_kind is not None else None
         if key is not None:
+            entry = json.loads(payload)
             for other in paths:
                 try:
-                    if _wake_key(other.read_text(encoding="utf-8"), default_kind) == key:
+                    other_payload = other.read_text(encoding="utf-8")
+                    if _wake_key(other_payload, default_kind) == key:
                         other.unlink()
+                        mention_id = json.loads(other_payload).get("mention_id")
+                        if type(mention_id) is int and mention_id > entry.get("mention_id", -1):
+                            entry["mention_id"] = mention_id
                 except (OSError, UnicodeError):
                     # The selected wake is already claimed. Let a later poll
                     # handle records we could not inspect or remove this time.
                     continue
+            return json.dumps(entry) if "mention_id" in entry else payload
         return payload
     return None
 
@@ -106,6 +113,7 @@ class AgentTrigger:
     def __init__(self, registry, data_dir: str = "./data"):
         self._registry = registry
         self._data_dir = Path(data_dir)
+        self.mentions = MentionRecovery(self._data_dir)
         self._proposal_queue = self._data_dir / "proposal_writer_queue"
         self._proposal_lock = threading.Lock()
         self._proposal_dispatch_at: dict[str, float] = {}
@@ -231,7 +239,8 @@ class AgentTrigger:
         self.trigger_sync(agent_name, message, channel, job_id, **kwargs)
 
     def trigger_sync(self, agent_name: str, message: str = "", channel: str = "general",
-                     job_id: int | None = None, *, identity_id: str | None = None, **kwargs):
+                     job_id: int | None = None, *, identity_id: str | None = None,
+                     mention_id: int | None = None, **kwargs):
         """Publish a complete wake for the addressed registration."""
         if identity_id is None and self._registry:
             instance = self._registry.get_instance(agent_name)
@@ -253,6 +262,14 @@ class AgentTrigger:
         if job_id is not None:
             entry["job_id"] = job_id
 
+        tracked = identity_id and mention_id is not None and job_id is None and "prompt" not in entry
+        if tracked:
+            entry["mention_id"] = mention_id
         _spool_trigger(queue, entry)
+        if tracked:
+            try:
+                self.mentions.track(identity_id, channel, mention_id)
+            except OSError:
+                log.exception("Could not save mention #%s for recovery; original wake was queued", mention_id)
 
         log.info("Queued @%s trigger (ch=%s, job=%s): %s", agent_name, channel, job_id, message[:80])

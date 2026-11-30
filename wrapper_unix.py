@@ -170,9 +170,12 @@ def get_activity_checker(session_name, trigger_flag=None, *, provider="", agent_
     last_hash = [None]
     _needs_input = [False]
     _is_active = [False]
+    ready = False
     patterns = pattern_store or PatternStore(agent_name)
 
     def check():
+        nonlocal ready
+        ready = False
         # External trigger: queue watcher injected a message
         triggered = False
         if trigger_flag is not None and trigger_flag[0]:
@@ -191,6 +194,7 @@ def get_activity_checker(session_name, trigger_flag=None, *, provider="", agent_
             _needs_input[0] = state == 'needs_input'
             done_marker = state == 'idle'
             busy_marker = state == 'working'
+            ready = result.returncode == 0 and done_marker and not triggered
             if provider == "codex":
                 output = _without_codex_input_animation(output)
             h = hash(output)
@@ -205,6 +209,7 @@ def get_activity_checker(session_name, trigger_flag=None, *, provider="", agent_
             return triggered
 
     check.needs_input = lambda: _needs_input[0]
+    check.input_ready = lambda: ready
     return check
 
 

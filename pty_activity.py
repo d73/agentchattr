@@ -9,9 +9,11 @@ def get_activity_checker(client, agent_name='unknown', trigger_flag=None, patter
     quiet = 0
     needs = False
     known = False
+    ready = False
 
     def check():
-        nonlocal previous, active, quiet, needs, known
+        nonlocal previous, active, quiet, needs, known, ready
+        ready = False
         # A queued prompt is not proof that the agent processed it.
         if trigger_flag and trigger_flag[0]:
             trigger_flag[0] = False
@@ -45,6 +47,7 @@ def get_activity_checker(client, agent_name='unknown', trigger_flag=None, patter
             previous, active, quiet, known = current, True, 0, True
             return True
         if state == 'idle':
+            ready = True
             previous, active, quiet, known = current, False, 5, True
             return False
         if previous is None:
@@ -65,4 +68,5 @@ def get_activity_checker(client, agent_name='unknown', trigger_flag=None, patter
         return active if known else None
 
     check.needs_input = lambda: needs
+    check.input_ready = lambda: ready
     return check

@@ -17,6 +17,7 @@ OUT_NAME = f"agentchattr-{VERSION}"
 INCLUDE_FILES = [
     "app.py",
     "agents.py",
+    "mention_recovery.py",
     "config_loader.py",
     "jobs.py",
     "job_lifecycle.py",
