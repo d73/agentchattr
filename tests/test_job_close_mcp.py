@@ -7,9 +7,8 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 import mcp_bridge as bridge
-from config_loader import load_config
 from job_lifecycle import ACTIVE, CLOSED, TODO, new_lifecycle, next_lifecycle
-from jobs import JobStore, job_leader_approval_status
+from jobs import JobStore
 from registry import RuntimeRegistry
 
 
@@ -25,11 +24,12 @@ class JobCloseMcpTests(unittest.TestCase):
         self.leader = self.registry.register("codex", requested_name="leader")
         self.other = self.registry.register("codex", requested_name="other")
         self.worker = self.registry.register("codex", requested_name="worker")
-        self.identities = [self.leader["identity_id"], self.other["identity_id"]]
-        self.config = {"job_leaders": {"identity_ids": self.identities}}
-        for name, value in {"jobs": self.jobs, "registry": self.registry, "config": self.config,
+        for name, value in {"jobs": self.jobs, "registry": self.registry, "_roles": {}, "_ROLES_FILE": None,
                             "room_settings": {"channels": ["general", "dev"]}}.items():
             self.enterContext(patch.object(bridge, name, value))
+        self.set_role(self.leader, "Leader")
+        self.set_role(self.other, "leader")
+        self.set_role(self.worker, "Worker")
         self.enterContext(patch.object(bridge, "_touch_presence"))
         self.events = Mock()
         self.jobs.on_change(self.events)
@@ -57,6 +57,9 @@ class JobCloseMcpTests(unittest.TestCase):
     def waiting(self, job, agent, value):
         return bridge.job_set_waiting_on(job["id"], value, ctx=self.context(agent))
 
+    def set_role(self, agent, role):
+        bridge.set_role(agent["name"], role, registration=(self.registry, agent["identity_id"]))
+
     def test_close_commits_lifecycle_note_and_waiting_history_once(self):
         job = self.start()
         self.waiting(job, self.worker, "Derek")
@@ -82,19 +85,25 @@ class JobCloseMcpTests(unittest.TestCase):
                          (self.leader["identity_id"], "assigning_leader", "Derek", None))
         self.assertEqual([call.args[0] for call in self.events.call_args_list], ["update", "message"])
 
-    def test_close_denies_unauthorized_identities_and_fail_closed_config(self):
+    def test_close_and_assigning_leader_waiting_on_follow_live_role(self):
         job = self.start()
-        with patch.object(bridge, "_roles", {self.worker["name"]: "leader"}):
-            self.assertIn("job_leaders.identity_ids", self.close(job, self.worker))
-            self.assertIn("job_leaders.identity_ids", self.close(job, self.worker, channel="general"))
-        for config in ({}, {"job_leaders": {}}, {"job_leaders": {"identity_ids": []}},
-                       {"job_leaders": {"identity_ids": [self.other["identity_id"]]}},
-                       {"job_leaders": {"identity_ids": self.leader["identity_id"]}}):
-            with self.subTest(config=config), patch.object(bridge, "config", config):
-                self.assertIn("job_leaders.identity_ids", self.close(job))
-                self.assertIn("job_leaders.identity_ids", self.waiting(job, self.leader, "Derek"))
+        self.assertIn("Leader role", self.close(job, self.worker, channel="general"))
+        for role in ("Worker", "Reviewer", ""):
+            with self.subTest(role=role):
+                self.set_role(self.leader, role)
+                self.assertIn("Leader role", self.close(job))
+                self.assertIn("Leader role", self.waiting(job, self.leader, "Derek"))
                 self.assertIsNone(json.loads(self.waiting(job, self.worker, None))["waiting_on"])
         self.assertEqual(self.jobs.get(job["id"]), job)
+        self.set_role(self.leader, "LEADERS")
+        self.assertEqual(json.loads(self.waiting(job, self.leader, "Derek"))["waiting_on"], "Derek")
+        self.assertEqual(json.loads(self.close(job))["status"], CLOSED)
+
+    def test_removing_display_role_revokes_registration_authority(self):
+        job = self.start()
+        bridge.set_role(self.leader["name"], "")
+        self.assertIn("Leader role", self.waiting(job, self.leader, "Derek"))
+        self.assertIn("Leader role", self.close(job))
 
     def test_close_denies_manual_todo_pending_and_wrong_channel(self):
         pending = self.assign()
@@ -161,41 +170,14 @@ class JobCloseMcpTests(unittest.TestCase):
         active = self.start()
         arguments = (active["id"], active["lifecycle"]["version"])
         self.assertIn("authenticated", bridge.job_close(*arguments))
+        self.assertIn("authenticated", bridge.job_set_waiting_on(active["id"], "Derek"))
         pending = dict(self.leader, state="pending")
         with patch.object(self.registry, "resolve_token", return_value=pending):
             self.assertIn("authenticated", self.close(active))
+            self.assertIn("authenticated", self.waiting(active, self.leader, "Derek"))
         self.registry.deregister(self.leader["name"])
         self.assertIn("authenticated", self.close(active))
-
-    def test_effective_approvals_follow_restart_reconnect_and_supersession(self):
-        leader_id, other_id = self.identities
-        job = self.start()
-        registry = RuntimeRegistry(self.root)
-        registry.seed({"codex": {}})
-        with patch.object(bridge, "registry", registry):
-            self.assertEqual(job_leader_approval_status(self.config, registry),
-                             (set(), {leader_id, other_id}, set()))
-            self.assertIsNone(registry.resolve_token("unknown"))
-            self.assertEqual(registry.resolve_token(self.leader["token"])["identity_id"], leader_id)
-            self.assertEqual(job_leader_approval_status(self.config, registry),
-                             ({leader_id}, {other_id}, set()))
-            self.assertEqual(json.loads(self.waiting(job, self.leader, "Derek"))["waiting_on"], "Derek")
-
-            registry.deregister(self.leader["name"], reclaimable=True)
-            self.assertEqual(job_leader_approval_status(self.config, registry),
-                             (set(), {leader_id, other_id}, set()))
-            replacement = registry.register("codex", requested_name=self.leader["name"])
-            self.assertNotEqual(replacement["identity_id"], leader_id)
-            self.assertEqual(job_leader_approval_status(self.config, registry),
-                             (set(), {other_id}, {leader_id}))
-            self.assertIn("authenticated", self.close(job))
-            self.assertIn("authenticated", self.waiting(job, self.leader, None))
-
-            self.assertIn("job_leaders.identity_ids", self.close(job, replacement))
-            self.identities.append(replacement["identity_id"])
-            self.assertIn("re-registered assigning identity", self.waiting(job, replacement, None))
-            self.assertEqual(json.loads(self.close(job, replacement))["status"], CLOSED)
-            self.assertEqual(self.jobs.get(job["id"])["lifecycle_events"][-1]["actor_kind"], "job_leader")
+        self.assertIn("authenticated", self.waiting(active, self.leader, "Derek"))
 
     def test_both_tools_recheck_registration_after_authentication(self):
         job = self.start()
@@ -206,26 +188,16 @@ class JobCloseMcpTests(unittest.TestCase):
         self.assertEqual(self.jobs.get(job["id"]), job)
         self.assertEqual(json.loads(self.waiting(job, self.worker, "Derek"))["waiting_on"], "Derek")
 
-    def test_registry_recovery_preserves_local_approvals_and_denies_retired_credentials(self):
+    def test_registry_recovery_denies_old_credentials(self):
         job = self.start()
         path = self.root / "registry.json"
         damaged = b'{"instances":'
         path.write_bytes(damaged)
-        (self.root / "config.toml").write_text("", encoding="utf-8")
-        local = self.root / "config.local.toml"
-        local.write_text(f'[operator]\nidentity = "local-operator"\n[job_leaders]\n'
-                         f'identity_ids = ["{self.leader["identity_id"]}"]\n', encoding="utf-8")
-        config_before = local.read_bytes()
         with self.assertLogs("atomic_io", "WARNING"):
             registry = RuntimeRegistry(self.root)
-        recovered_config = load_config(self.root)
-        self.assertEqual(recovered_config["operator"]["identity"], "local-operator")
-        self.assertEqual(local.read_bytes(), config_before)
         backup, = path.parent.glob("registry.json.corrupt-*")
         self.assertEqual(backup.read_bytes(), damaged)
-        self.assertEqual(job_leader_approval_status(recovered_config, registry),
-                         (set(), set(), {self.leader["identity_id"]}))
-        with patch.object(bridge, "config", recovered_config), patch.object(bridge, "registry", registry):
+        with patch.object(bridge, "registry", registry):
             self.assertIn("authenticated", self.close(job))
             self.assertIn("authenticated", self.waiting(job, self.leader, "Derek"))
         self.assertEqual(self.jobs.get(job["id"]), job)
@@ -328,18 +300,24 @@ class JobCloseMcpTests(unittest.TestCase):
         for agent in (self.worker, self.leader):
             self.assertIn("Active Job", self.waiting(job, agent, "Derek"))
 
-    def test_waiting_on_denies_role_and_display_name_spoofing(self):
+    def test_waiting_on_accepts_fresh_authorized_assigner_but_denies_other_registrations(self):
         job = self.start()
-        with patch.object(bridge, "_roles", {"other": "leader"}):
-            self.assertIn("ask leader", self.waiting(job, self.other, "Derek"))
-        for original in (self.leader, self.worker):
-            self.registry.deregister(original["name"])
-            new = self.registry.register("codex", requested_name=original["name"])
-            self.assertNotEqual(new["identity_id"], original["identity_id"])
-            self.identities.append(new["identity_id"])
-            error = "re-registered assigning identity" if original is self.leader else "ask leader"
-            self.assertIn(error, self.waiting(job, new, "Derek"))
+        self.assertIn("ask leader", self.waiting(job, self.other, "Derek"))
+        self.registry.deregister(self.worker["name"])
+        worker_replacement = self.registry.register("codex", requested_name=self.worker["name"])
+        self.set_role(worker_replacement, "Leader")
+        self.assertIn("ask leader", self.waiting(job, worker_replacement, "Derek"))
+        self.registry.deregister(self.leader["name"])
+        replacement = self.registry.register("codex", requested_name=self.leader["name"])
+        self.assertNotEqual(replacement["identity_id"], self.leader["identity_id"])
+        self.assertIn("Leader role", self.waiting(job, replacement, "Derek"))
+        self.assertIn("Leader role", self.close(job, replacement))
         self.assertEqual(self.jobs.get(job["id"]), job)
+        self.set_role(replacement, "Leader")
+        self.assertEqual(json.loads(self.waiting(job, replacement, "Derek"))["waiting_on"], "Derek")
+        stored = self.jobs.get(job["id"])
+        self.assertEqual(stored["assignment"]["assigned_by_identity_id"], self.leader["identity_id"])
+        self.assertEqual(stored["waiting_on_events"][-1]["actor_identity_id"], replacement["identity_id"])
 
     def test_leader_only_performs_complete_through_dedicated_store_path(self):
         job = self.start()
@@ -353,12 +331,6 @@ class JobCloseMcpTests(unittest.TestCase):
                 job["id"], "complete", actor=self.leader["identity_id"], actor_kind=actor_kind,
                 expected_uid=job["uid"], expected_version=job["lifecycle"]["version"], operation_id="spoof",
             ))
-
-    def test_leader_config_is_local_only(self):
-        (self.root / "config.toml").write_text('[job_leaders]\nidentity_ids = ["bundled"]\n', encoding="utf-8")
-        self.assertNotIn("job_leaders", load_config(self.root))
-        (self.root / "config.local.toml").write_text('[job_leaders]\nidentity_ids = ["local"]\n', encoding="utf-8")
-        self.assertEqual(load_config(self.root)["job_leaders"]["identity_ids"], ["local"])
 
 
 class JobCloseToolRegistrationTests(unittest.IsolatedAsyncioTestCase):

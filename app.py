@@ -24,7 +24,7 @@ from attachment_storage import DEFAULT_IMAGE_LIMIT_MB, IMAGE_UPLOAD_EXTS, image_
 from store import MessageStore
 from rules import RuleStore
 from summaries import SummaryStore
-from jobs import JobStore, job_leader_approval_status, normalize_waiting_on
+from jobs import JobStore, normalize_waiting_on
 from job_reopen import ReopenConflict
 from schedules import ScheduleStore, parse_schedule_spec
 from router import Router
@@ -654,11 +654,6 @@ def configure(cfg: dict, session_token: str = ""):
     # Registry: single source of truth for all live agent state
     registry = RuntimeRegistry(data_dir=data_dir)
     registry.seed(cfg.get("agents", {}))
-    _, awaiting_auth, missing = job_leader_approval_status(cfg, registry)
-    if awaiting_auth:
-        log.warning("Job leader approvals awaiting verified reconnect: %r", sorted(awaiting_auth))
-    if missing:
-        log.warning("Job leader approvals missing from the registry: %r. Check config.local.toml.", sorted(missing))
     registry.on_change(_on_registry_change)
 
     # Router starts with base agent names (backward compat for direct MCP users),
@@ -2937,13 +2932,18 @@ async def get_roles():
 async def set_agent_role(agent_name: str, request: Request):
     """Set or clear an agent's role."""
     import mcp_bridge
+    target = registry.get_instance(agent_name, include_reclaimable=True) if registry else None
+    registration = (registry, target["identity_id"]) if target else None
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "invalid json"}, status_code=400)
     role = body.get("role", "").strip()
     try:
-        mcp_bridge.set_role(agent_name, role)
+        mcp_bridge.set_role(agent_name, role, registration=registration)
+    except ValueError as exc:
+        await broadcast_status()
+        return JSONResponse({"error": str(exc)}, status_code=409)
     except OSError:
         log.exception("Failed to save role for %s", agent_name)
         # The browser updates the role optimistically; restore the saved value.
@@ -2998,14 +2998,15 @@ async def get_rules_freshness():
     return JSONResponse(rules.agent_freshness())
 
 
-def _assign_startup_role(name: str, role: str) -> bool:
+def _assign_startup_role(name: str, role: str, identity_id: str) -> bool:
     """Save the picker assignment and return whether its custom list changed."""
     import mcp_bridge
 
     previous = room_settings["custom_roles"]
     lower = role.lower()
+    registration = (registry, identity_id)
     if lower in PRESET_ROLES or any(saved.lower() == lower for saved in previous):
-        mcp_bridge.set_role(name, role)
+        mcp_bridge.set_role(name, role, registration=registration)
         return False
 
     room_settings["custom_roles"] = [*previous, role][-20:]
@@ -3015,8 +3016,8 @@ def _assign_startup_role(name: str, role: str) -> bool:
         room_settings["custom_roles"] = previous
         raise
     try:
-        mcp_bridge.set_role(name, role)
-    except OSError:
+        mcp_bridge.set_role(name, role, registration=registration)
+    except (OSError, ValueError):
         room_settings["custom_roles"] = previous
         try:
             _save_settings()
@@ -3071,8 +3072,8 @@ async def register_agent(request: Request):
     custom_roles_changed = False
     if role is not None:
         try:
-            custom_roles_changed = _assign_startup_role(result["name"], role)
-        except OSError:
+            custom_roles_changed = _assign_startup_role(result["name"], role, result["identity_id"])
+        except (OSError, ValueError):
             log.exception("Could not save startup role for %s", result["name"])
             registry.deregister(result["name"], identity_id=result["identity_id"])
             return JSONResponse({"error": "Could not save startup role. Retry when storage is available."},

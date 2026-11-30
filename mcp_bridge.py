@@ -16,7 +16,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from atomic_io import atomic_write_text
 from job_lifecycle import TODO
 from job_reopen import ReopenConflict, delegate_role
-from jobs import job_leader_approval_status
+from role_labels import is_leader_role
 from rotation import missing_record
 
 from attachment_storage import copy_image_attachment
@@ -135,7 +135,7 @@ _MCP_INSTRUCTIONS = (
     "with its job_id and assignment_id. Acceptance sets the Job to Active and returns the instructions. "
     "Begin the work in that Job thread. A verified registered agent can create and assign a Job using job_assign.\n\n"
     "Use job_set_waiting_on to set or clear who an Active Job needs action from as its assignee or assigning leader.\n"
-    "An approved active Job leader can use job_close on an Active Job in any channel, "
+    "An active registration with the Leader role can use job_close on an Active Job in any channel, "
     "including Jobs created manually or assigned by another leader, if no assignment is pending. "
     "Use the Job header's lifecycle.version and, if supplied, its actual channel.\n\n"
     "CRITICAL — Proposing Jobs:\n"
@@ -570,15 +570,28 @@ def _commit_roles(roles: dict[str, str]):
     _roles = roles
 
 
-def set_role(name: str, role: str):
-    """Set or clear an agent's role. Empty string clears."""
+def set_role(name: str, role: str, *, registration=None):
+    """Set or clear a display role and update authority for the selected registration."""
+    global _roles
     with _roles_lock:
-        roles = dict(_roles)
+        previous = _roles
+        roles = dict(previous)
         if role:
             roles[name] = role
         else:
             roles.pop(name, None)
         _commit_roles(roles)
+        if registration is not None:
+            role_registry, identity_id = registration
+            try:
+                role_registry.set_leader_authority(name, identity_id, is_leader_role(role))
+            except (OSError, ValueError):
+                try:
+                    _commit_roles(previous)
+                except OSError:
+                    _roles = previous
+                    log.exception("Could not restore the role display for %s", name)
+                raise
 
 
 def get_role(name: str) -> str:
@@ -1188,6 +1201,13 @@ def _assignment_actor(ctx):
     return None
 
 
+def _active_job_leader(actor):
+    with _roles_lock:
+        name = actor["name"]
+        return (is_leader_role(get_role(name))
+                and registry.has_active_leader_authority(name, actor["identity_id"]))
+
+
 def _assignment_channel(job_id, channel):
     if job_id is None:
         channel = channel or "general"
@@ -1293,7 +1313,7 @@ def job_decline(job_id: int, assignment_id: str, reason: str | None = None,
 
 def job_close(job_id: int, expected_version: int, note: str | None = None,
               channel: str | None = None, ctx: Context | None = None) -> str:
-    """Complete an Active Job in any channel as an approved active Job leader.
+    """Complete an Active Job in any channel with an active Leader registration.
 
     The Job must have no pending assignment. Use the Job header's lifecycle.version
     as expected_version and pass the Job's actual channel if specifying one.
@@ -1304,8 +1324,7 @@ def job_close(job_id: int, expected_version: int, note: str | None = None,
     if jobs is None:
         return "Error: the Job store is unavailable."
     try:
-        effective, _, _ = job_leader_approval_status(config or {}, registry)
-        job = jobs.close_as_leader(job_id, channel=channel, actor=actor, effective_leader_ids=effective,
+        job = jobs.close_as_leader(job_id, channel=channel, actor=actor, is_leader=_active_job_leader(actor),
                                    expected_version=expected_version, note=note)
         if job is None and channel is None:
             return f"Error: {missing_record(jobs, 'Job', job_id, 'Job not found.')}"
@@ -1323,15 +1342,14 @@ def job_close(job_id: int, expected_version: int, note: str | None = None,
 
 
 def job_set_waiting_on(job_id: int, waiting_on: str | None, ctx: Context | None = None) -> str:
-    """Set who an Active Job is waiting on as its assignee or configured assigning leader."""
+    """Set who an Active Job is waiting on as its assignee or an active Leader with the assigning chat ID."""
     actor = _assignment_actor(ctx)
     if not actor:
         return "Error: an authenticated Job assignee or assigning leader is required."
     if jobs is None:
         return "Error: the Job store is unavailable."
     try:
-        effective, _, _ = job_leader_approval_status(config or {}, registry)
-        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor, effective_leader_ids=effective)
+        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor, is_leader=_active_job_leader(actor))
     except ValueError as exc:
         return f"Error: {exc}"
     except OSError:
