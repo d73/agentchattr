@@ -148,6 +148,32 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         self.assertIsNone(self.job_request("GET", route)["waiting_on"])
         self.job_request("GET", "/api/jobs/99999", expected=404)
 
+    def test_full_spec_is_committed_verbatim_before_the_assignee_wakes(self):
+        self.start_assignment_server()
+        leader = self.register("spec-leader")
+        worker = self.register("spec-worker")
+        self.post(f"/api/heartbeat/{worker['name']}", agent=worker, body={"active": False})
+        summary = "s" * 200
+        spec = " \n" + "Detailed acceptance criteria.\n" * 50 + "Trailing whitespace. \n"
+        self.assertGreater(len(spec), 1000)
+        assigned = self.job("job_assign", leader, title="Long spec fixture", assignee=worker["name"],
+                            instructions=f" \t{summary} \n", spec=spec)
+
+        job_id = assigned["job_id"]
+        self.assignment_wake(worker, job_id)
+        accepted = self.job("job_accept", worker, job_id=job_id, assignment_id=assigned["assignment_id"])
+        self.assertEqual((accepted["status"], accepted["instructions"]), ("core.active", summary))
+        thread = self.job("chat_read", worker, job_id=job_id)
+        header, posted_spec, invitation, work = thread
+        self.assertEqual(posted_spec["text"], spec)
+        self.assertEqual((posted_spec["sender"], posted_spec["sender_identity"]),
+                         (leader["name"], leader["identity_id"]))
+        self.assertEqual(header["spec_message_id"], posted_spec["id"])
+        self.assertEqual(accepted["spec_message_id"], posted_spec["id"])
+        for message in (invitation, work):
+            self.assertIn(summary, message["text"])
+            self.assertIn(f"message #{posted_spec['id']}", message["text"])
+
     def test_configured_assigning_leader_updates_waiting_on_and_closes_through_mcp(self):
         server = self.start_assignment_server()
         leader = self.register("close-leader")

@@ -704,9 +704,9 @@ def chat_read(
     # Job-scoped read: return job metadata plus the thread messages
     if job_id and jobs:
         job = jobs.get(job_id)
-        msgs = jobs.get_messages(job_id)
-        if job is None or msgs is None:
+        if job is None:
             return f"Error: job #{job_id} not found."
+        msgs = list(job["messages"])
         # Remember so chat_send defaults back to this job thread.
         if sender:
             with _last_read_lock:
@@ -737,6 +737,8 @@ def chat_read(
         }]
         caller_identity = authenticated["identity_id"] if authenticated else None
         assignment = job.get("assignment")
+        if assignment and "spec_message_id" in assignment:
+            out[0]["spec_message_id"] = assignment["spec_message_id"]
         if (assignment and caller_identity == assignment["assignee_identity_id"]
                 and assignment["state"] == "pending" and job["lifecycle"]["core_id"] == TODO
                 and job["assignee"] == assignment["assignee_name"]):
@@ -1149,15 +1151,21 @@ def _assignment_result(job, *, include_work=False):
               "assignee": assignment["assignee_name"]}
     if include_work:
         result.update(dispatch_id=assignment["dispatch_id"], instructions=assignment["instructions"])
+        if "spec_message_id" in assignment:
+            result["spec_message_id"] = assignment["spec_message_id"]
     return json.dumps(result, ensure_ascii=False)
 
 
 def job_assign(assignee: str, instructions: str, job_id: int | None = None,
-               title: str | None = None, channel: str | None = None, ctx: Context | None = None) -> str:
+               title: str | None = None, channel: str | None = None, ctx: Context | None = None,
+               *, spec: str | None = None) -> str:
     """Create and assign a Job by title, or reassign your own To Do Job.
 
     Use the worker's exact registered chat ID. Supply either job_id or title.
     A new Job defaults to general. An existing Job uses its channel unless specified.
+    Supply instructions alone for up to 1,000 characters of work instructions.
+    With a nonblank spec, instructions is a summary of up to 200 characters
+    after trimming. The worker should read the Job thread for the full spec.
     """
     actor = _assignment_actor(ctx)
     if not actor:
@@ -1173,7 +1181,7 @@ def job_assign(assignee: str, instructions: str, job_id: int | None = None,
         job = jobs.assign(job_id, channel=_assignment_channel(job_id, channel),
                           assigned_by=actor["name"], assigned_by_identity_id=actor["identity_id"],
                           assignee_identity_id=recipient["identity_id"], assignee_name=recipient["name"],
-                          instructions=instructions, title=title)
+                          instructions=instructions, title=title, spec=spec)
     except ValueError as exc:
         return f"Error: {exc}"
     except OSError:
@@ -1206,7 +1214,11 @@ def _decide_assignment(job_id, assignment_id, channel, ctx, *, accept, reason=No
 
 
 def job_accept(job_id: int, assignment_id: str, channel: str | None = None, ctx: Context | None = None) -> str:
-    """Accept your current assignment, set the Job Active, and return the committed work."""
+    """Accept your current assignment and set the Job Active.
+
+    If the result includes spec_message_id, instructions is a short summary.
+    Use chat_read with the Job ID to read the full spec in that thread message.
+    """
     return _decide_assignment(job_id, assignment_id, channel, ctx, accept=True)
 
 
