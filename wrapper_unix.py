@@ -26,10 +26,14 @@ from restart_policy import RestartPolicy
 TMUX_COMMAND_TIMEOUT = 5.0
 
 
+def _run_tmux(*args: str, **options):
+    return subprocess.run(["tmux", *args], **options)
+
+
 def _session_exists(session_name: str) -> bool:
     """Return True while the tmux session is still alive."""
-    result = subprocess.run(
-        ["tmux", "has-session", "-t", session_name],
+    result = _run_tmux(
+        "has-session", "-t", session_name,
         capture_output=True,
     )
     return result.returncode == 0
@@ -49,8 +53,8 @@ def _check_tmux():
 
 def _pane_id(tmux_session: str) -> str | None:
     """Resolve the session's active pane once, so paste and Enter hit the same pane."""
-    result = subprocess.run(
-        ["tmux", "display-message", "-p", "-t", tmux_session, "#{pane_id}"],
+    result = _run_tmux(
+        "display-message", "-p", "-t", tmux_session, "#{pane_id}",
         capture_output=True, timeout=TMUX_COMMAND_TIMEOUT,
     )
     if result.returncode != 0:
@@ -60,8 +64,10 @@ def _pane_id(tmux_session: str) -> str | None:
 
 
 def _drop_buffer(name: str) -> None:
-    subprocess.run(["tmux", "delete-buffer", "-b", name],
-                   capture_output=True, timeout=TMUX_COMMAND_TIMEOUT)
+    _run_tmux(
+        "delete-buffer", "-b", name,
+        capture_output=True, timeout=TMUX_COMMAND_TIMEOUT,
+    )
 
 
 def inject(text: str, *, tmux_session: str, delay: float = 0.3) -> bool:
@@ -104,8 +110,8 @@ def _deliver(text: str, tmux_session: str, buffer_name: str, delay: float) -> bo
         print(f"  INJECT FAILED: no pane for tmux session {tmux_session!r}")
         return False
 
-    loaded = subprocess.run(
-        ["tmux", "load-buffer", "-b", buffer_name, "-"],
+    loaded = _run_tmux(
+        "load-buffer", "-b", buffer_name, "-",
         input=text.encode("utf-8"),
         capture_output=True, timeout=TMUX_COMMAND_TIMEOUT,
     )
@@ -116,8 +122,8 @@ def _deliver(text: str, tmux_session: str, buffer_name: str, delay: float) -> bo
         return False
 
     # -p: bracket the paste if the pane asked for it; -d: drop the buffer after.
-    pasted = subprocess.run(
-        ["tmux", "paste-buffer", "-p", "-d", "-b", buffer_name, "-t", pane],
+    pasted = _run_tmux(
+        "paste-buffer", "-p", "-d", "-b", buffer_name, "-t", pane,
         capture_output=True, timeout=TMUX_COMMAND_TIMEOUT,
     )
     if pasted.returncode != 0:
@@ -128,8 +134,8 @@ def _deliver(text: str, tmux_session: str, buffer_name: str, delay: float) -> bo
 
     # Scale delay with text length so longer prompts get more processing time
     time.sleep(max(delay, len(text) * 0.001))
-    entered = subprocess.run(
-        ["tmux", "send-keys", "-t", pane, "Enter"],
+    entered = _run_tmux(
+        "send-keys", "-t", pane, "Enter",
         capture_output=True, timeout=TMUX_COMMAND_TIMEOUT,
     )
     if entered.returncode != 0:
@@ -173,8 +179,8 @@ def get_activity_checker(session_name, trigger_flag=None, *, provider="", agent_
             trigger_flag[0] = False
             triggered = True
         try:
-            result = subprocess.run(
-                ["tmux", "capture-pane", "-t", session_name, "-p"],
+            result = _run_tmux(
+                "capture-pane", "-t", session_name, "-p",
                 capture_output=True, timeout=2,
             )
             output = result.stdout
@@ -256,16 +262,16 @@ def run_agent(
     while True:
         try:
             # Clean up stale session from a previous crash
-            subprocess.run(
-                ["tmux", "kill-session", "-t", session_name],
+            _run_tmux(
+                "kill-session", "-t", session_name,
                 capture_output=True,
             )
 
             # Create tmux session running the agent CLI
             started_at = time.monotonic()
-            result = subprocess.run(
-                ["tmux", "new-session", "-d", "-s", session_name,
-                 "-c", abs_cwd, agent_cmd],
+            result = _run_tmux(
+                "new-session", "-d", "-s", session_name,
+                "-c", abs_cwd, agent_cmd,
                 env=env,
             )
             if result.returncode != 0:
@@ -273,7 +279,7 @@ def run_agent(
                 break
 
             # Attach — blocks until agent exits or user detaches (Ctrl+B, D)
-            subprocess.run(["tmux", "attach-session", "-t", session_name])
+            _run_tmux("attach-session", "-t", session_name)
 
             # Check: did the agent exit, or did the user just detach?
             if _session_exists(session_name):
@@ -292,8 +298,8 @@ def run_agent(
             restart.wait_before_restart(started_at, f"{agent.capitalize()} exited.", time.sleep)
         except KeyboardInterrupt:
             # Kill the tmux session on Ctrl+C
-            subprocess.run(
-                ["tmux", "kill-session", "-t", session_name],
+            _run_tmux(
+                "kill-session", "-t", session_name,
                 capture_output=True,
             )
             break

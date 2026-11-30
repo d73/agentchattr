@@ -97,7 +97,7 @@ def main():
     session_token = secrets.token_hex(32)
 
     # Configure the FastAPI app (creates shared store)
-    from app import app, configure, set_event_loop, set_shutdown_hook, store as _store_ref
+    from app import app, configure, set_event_loop, set_shutdown_hook
     configure(config, session_token=session_token)
 
     # Share stores with the MCP bridge
