@@ -403,13 +403,29 @@ AgentChattr checks at server startup and once per hour. The `[rotation]` table i
 
 Open a ZIP with any ZIP reader. It contains `manifest.json` with its payload
 SHA-256 and either `messages.jsonl`, `jobs.json`, or the original log filename.
-Chat and Job archives keep their original IDs and remain on disk until removed
-manually. These operational ZIPs use a separate format from the interactive
-project export/import feature.
+Chat and Job archives keep their original IDs. These operational ZIPs use a
+separate format from the interactive project export/import feature.
+
+Closed Job ZIP retention is Off by default. Before enabling it, run
+`python run.py --preview-job-zip-expiry` from the installation with the same
+data-directory override as the server, if it uses one. The command prints the
+number of verified Job ZIPs at least 30 days old without starting the server or
+writing to the data directory. Review the count, then set
+`job_zip_retention_days = 30` under `[rotation]` in `config.local.toml` and
+restart the server. Startup maintenance applies the setting immediately.
+Use `job_zip_retention_days = 0` and restart to turn it Off.
 
 The rotation service owns the server-log ZIPs and removes expired ones during
 maintenance. The message and Job stores publish their own immutable ZIPs.
 Operators control their retention and remove them manually when appropriate.
+When enabled, rotation expires closed Job ZIPs 30 days after the creation time
+recorded in their manifests. Older ZIPs without that field, invalid ZIPs, and
+chat ZIPs stay on disk for manual retention. Expiry records the ZIP name,
+Job IDs, and upload removal count in the server logs. Uploads are removed only
+after the ZIP is gone and a reference scan confirms that they are unshared.
+Rotation writes a cleanup journal before removing a ZIP with upload references
+and removes the journal once the scan and any deletions succeed. A later
+enabled pass retries unfinished cleanup.
 Rotation owns the temporary ZIPs and transaction markers and removes them
 when the operation finishes or recovers on the next run. The server log writer
 sets each current log's age marker on creation, and maintenance removes it

@@ -9,17 +9,22 @@ COPY_CHUNK_BYTES = 64 * 1024
 UPLOAD_URL_PREFIX = "/uploads/"
 
 
-def upload_references(messages):
+def upload_references(messages, *, strict=False):
     """Yield upload-relative URL paths from stored message attachments."""
     for message in messages:
         attachments = message.get("attachments")
+        if attachments is None:
+            continue
         if not isinstance(attachments, (list, tuple)):
+            if strict:
+                raise ValueError("Malformed attachment list")
             continue
         for attachment in attachments:
-            if isinstance(attachment, dict):
-                url = attachment.get("url")
-                if isinstance(url, str) and url.startswith(UPLOAD_URL_PREFIX):
-                    yield url[len(UPLOAD_URL_PREFIX):]
+            url = attachment.get("url") if isinstance(attachment, dict) else None
+            if isinstance(url, str) and url.startswith(UPLOAD_URL_PREFIX):
+                yield url[len(UPLOAD_URL_PREFIX):]
+            elif strict and not isinstance(url, str):
+                raise ValueError("Malformed attachment URL")
 
 
 def image_upload_limit(config: dict) -> tuple[float, int]:

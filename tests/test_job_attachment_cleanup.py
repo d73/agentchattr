@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import archive
 from jobs import JobStore
-from rotation import DAY, RotationLimits
+from rotation import DAY, RotationLimits, job_expiry_journal
 from store import MessageStore
 
 
@@ -164,3 +164,103 @@ class JobAttachmentCleanupTests(unittest.TestCase):
 
         self.assertEqual(self.chat.delete([message["id"]]), [message["id"]])
         self.assertFalse(upload.exists())
+
+    def rotate_closed(self, *paths, written_at=1_800_000_000):
+        with patch("jobs.time.time", return_value=written_at - 8 * DAY):
+            self.message(self.job(status="archived"), *(path.name for path in paths))
+        return self.jobs.rotate(RotationLimits(), written_at)
+
+    def test_expiry_keeps_references_from_live_jobs_chat_and_surviving_zips(self):
+        now = 1_800_000_000
+        unique, live_job, live_chat, archived_job, archived_chat = (
+            self.upload(name + ".png") for name in ("unique", "job", "chat", "job-zip", "chat-zip")
+        )
+        expired = self.rotate_closed(unique, live_job, live_chat, archived_job, archived_chat)
+        surviving = self.rotate_closed(archived_job, written_at=now + DAY)
+        self.message(self.job(), live_job.name)
+        self.chat.add("tester", "live", timestamp=now,
+                      attachments=[{"url": f"/uploads/{live_chat.name}"}])
+        self.chat.add("tester", "archived", timestamp=now - 8 * DAY,
+                      attachments=[{"url": f"/uploads/{archived_chat.name}"}])
+        chat_zip = self.chat.rotate(RotationLimits(), now)
+
+        with self.assertLogs("jobs", "WARNING") as logs:
+            self.jobs.expire_archives(now + 30 * DAY)
+
+        self.assertFalse(expired.exists())
+        self.assertFalse(unique.exists())
+        self.assertFalse(job_expiry_journal(expired).exists())
+        self.assertIn("1 uploads removed", logs.output[-1])
+        for path in (live_job, live_chat, archived_job, archived_chat, surviving, chat_zip):
+            self.assertTrue(path.exists(), path)
+
+    def test_expiry_retries_after_interruption_and_rescans_new_references(self):
+        now = 1_800_000_000
+        orphan = self.upload("orphan.png")
+        shared = self.upload("now-shared.txt")
+        archive = self.rotate_closed(orphan, shared)
+        journal = job_expiry_journal(archive)
+        with patch.object(self.jobs, "_finish_archive_expiry", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.jobs.expire_archives(now + 30 * DAY)
+        self.assertFalse(archive.exists())
+        self.assertTrue(journal.is_file())
+        self.assertTrue(orphan.is_file())
+        self.message(self.job(), shared.name)
+
+        reopened = JobStore(str(self.root / "data" / "jobs.json"), message_store=self.chat)
+        with self.assertLogs("jobs", "INFO") as logs:
+            reopened.expire_archives(now + 30 * DAY)
+        self.assertIn("1 uploads removed", logs.output[-1])
+        self.assertFalse(journal.exists())
+        self.assertFalse(orphan.exists())
+        self.assertTrue(shared.is_file())
+
+    def test_uncertain_references_or_unlink_failure_defer_cleanup(self):
+        now = 1_800_000_000
+        first, second = self.upload("first.png"), self.upload("second.png")
+        archive = self.rotate_closed(first, second)
+        journal = job_expiry_journal(archive)
+        bad_chat_archive = archive.with_name("messages-20200101-20200101-000001.zip")
+        bad_chat_archive.write_bytes(b"invalid")
+
+        with self.assertLogs("jobs", "WARNING"):
+            self.jobs.expire_archives(now + 30 * DAY)
+        self.assertFalse(archive.exists())
+        self.assertTrue(all(path.is_file() for path in (first, second, journal)))
+        bad_chat_archive.unlink()
+        unlink = Path.unlink
+
+        def fail_second(path, *args, **kwargs):
+            if path == second:
+                raise PermissionError("fixture")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=fail_second), self.assertLogs("jobs", "WARNING"):
+            self.jobs.expire_archives(now + 30 * DAY)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.is_file())
+        self.assertTrue(journal.is_file())
+
+        self.jobs.expire_archives(now + 30 * DAY)
+        self.assertFalse(second.exists())
+        self.assertFalse(journal.exists())
+
+    def test_zip_unlink_failure_keeps_upload_until_expiry_succeeds(self):
+        now = 1_800_000_000
+        upload = self.upload("retained.png")
+        archive = self.rotate_closed(upload)
+        journal = job_expiry_journal(archive)
+        unlink = Path.unlink
+
+        def fail_archive(path, *args, **kwargs):
+            if path == archive:
+                raise PermissionError("fixture")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=fail_archive), self.assertLogs("jobs", "WARNING"):
+            self.jobs.expire_archives(now + 30 * DAY)
+        self.assertTrue(all(path.is_file() for path in (upload, archive, journal)))
+
+        self.jobs.expire_archives(now + 30 * DAY)
+        self.assertFalse(any(path.exists() for path in (upload, archive, journal)))

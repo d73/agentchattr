@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,11 @@ import app
 from jobs import JobStore
 import mcp_bridge
 import rotation
-from rotation import DAY, SERVER_OUTPUT, RotationLimits, ServerLogStream, maintain_logs
+import run
+from rotation import (
+    DAY, SERVER_OUTPUT, RotationLimits, ServerLogStream, eligible_job_archives,
+    job_expiry_journal, maintain, maintain_logs,
+)
 from store import MessageStore
 
 
@@ -194,3 +199,128 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(RotationLimits.from_config(config), RotationLimits(100, 2, 5))
         with self.assertRaisesRegex(ValueError, "max_bytes"):
             RotationLimits.from_config({"rotation": {"max_bytes": False}})
+
+    def test_job_zip_retention_uses_only_off_or_thirty_days(self):
+        self.assertEqual(RotationLimits.from_config({}).job_zip_retention_days, 0)
+        for value in (0, 30):
+            self.assertEqual(RotationLimits.from_config(
+                {"rotation": {"job_zip_retention_days": value}}
+            ).job_zip_retention_days, value)
+        for invalid in (False, 29, 30.0, "30"):
+            with self.assertRaisesRegex(ValueError, "job_zip_retention_days"):
+                RotationLimits.from_config({"rotation": {"job_zip_retention_days": invalid}})
+
+    def test_local_config_can_enable_retention_without_overwriting_rotation_limits(self):
+        from config_loader import load_config
+
+        (self.root / "config.toml").write_text("[rotation]\nmax_days = 5\n", encoding="utf-8")
+        (self.root / "config.local.toml").write_text("[rotation]\njob_zip_retention_days = 30\n",
+                                                     encoding="utf-8")
+        self.assertEqual(RotationLimits.from_config(load_config(self.root)),
+                         RotationLimits(max_days=5, job_zip_retention_days=30))
+
+    def rewrite_job_zip(self, path, change, *, update_checksum=True):
+        with zipfile.ZipFile(path) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            records = json.loads(archive.read("jobs.json"))
+        change(manifest, records)
+        payload = json.dumps(records).encode()
+        if update_checksum:
+            manifest["sha256"] = hashlib.sha256(payload).hexdigest()
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("jobs.json", payload)
+            archive.writestr("manifest.json", json.dumps(manifest))
+
+    def test_preview_and_off_are_read_only_and_cutoff_uses_zip_creation(self):
+        older = self.job("archived", 60)
+        newer = self.job("archived", 1, "x" * 900)
+        closed_zip = self.jobs.rotate(RotationLimits(max_bytes=1300), NOW)
+        self.assertEqual([job["id"] for job in json.loads(self.read_archive(closed_zip, "jobs.json"))],
+                         [older["id"], newer["id"]])
+        self.job("archived", 70)
+        recent_zip = self.jobs.rotate(RotationLimits(), NOW + DAY)
+        os.utime(recent_zip, (NOW - 90 * DAY, NOW - 90 * DAY))
+        os.utime(closed_zip, (NOW + 80 * DAY, NOW + 80 * DAY))
+        cutoff = NOW + 30 * DAY
+        directory = self.root / "archive"
+        self.assertEqual(list(eligible_job_archives(directory, cutoff - 0.001)), [])
+        originals = {path: path.read_bytes() for path in directory.iterdir()}
+        with patch("rotation.time.time", return_value=cutoff):
+            maintain(self.root, self.chat, self.jobs, RotationLimits())
+            with patch("config_loader.load_config", return_value={"server": {"data_dir": str(self.root)}}), \
+                 patch.object(sys, "argv", ["run.py", "--preview-job-zip-expiry"]), patch("builtins.print") as output:
+                run.main()
+            self.assertEqual(output.call_args_list[0].args, ("Closed Job ZIP retention is Off.",))
+            self.assertEqual(output.call_args_list[1].args, (f"Eligible at 30 days: 1 ({directory})",))
+            self.assertEqual({path: path.read_bytes() for path in directory.iterdir()}, originals)
+            with self.assertLogs("jobs", "WARNING") as logs:
+                maintain(self.root, self.chat, self.jobs, RotationLimits(job_zip_retention_days=30))
+        self.assertIn(f"Job IDs [{older['id']}, {newer['id']}], 0 uploads removed", logs.output[0])
+        self.assertFalse(closed_zip.exists())
+        self.assertTrue(recent_zip.exists())
+
+    def test_expiry_skips_legacy_invalid_and_other_archives(self):
+        for age in (8, 10, 12, 14, 16, 18):
+            self.job("archived", age)
+            self.jobs.rotate(RotationLimits(), NOW)
+        legacy, wrong_kind, bad_ids, bad_checksum, damaged, valid = sorted(
+            (self.root / "archive").glob("jobs-*.zip")
+        )
+        self.rewrite_job_zip(legacy, lambda manifest, _: manifest.pop("rotated_at"))
+        self.rewrite_job_zip(wrong_kind, lambda manifest, _: manifest.update(kind="messages"))
+        self.rewrite_job_zip(bad_ids, lambda manifest, _: manifest.update(ids=[9999]))
+        self.rewrite_job_zip(bad_checksum, lambda _, records: records[0].update(title="modified"),
+                             update_checksum=False)
+        damaged.write_bytes(b"not a zip")
+        self.add_chat("archive", age=12)
+        chat_zip = self.chat.rotate(RotationLimits(), NOW)
+        manual = valid.with_name("manual-export.zip")
+        manual.write_bytes(valid.read_bytes())
+        unsafe = valid.with_name("jobs-20010101-20010101-000001.zip")
+        unsafe.mkdir()
+        log_zip = valid.with_name("server-startup.stdout.log-copy.zip")
+        log_zip.write_bytes(valid.read_bytes())
+        active = self.job("done", 90)
+
+        with self.assertLogs("rotation", "WARNING") as warnings, self.assertLogs("jobs", "WARNING"):
+            self.jobs.expire_archives(NOW + 30 * DAY)
+        self.assertEqual(len(warnings.output), 5)
+        self.assertFalse(valid.exists())
+        for path in (legacy, wrong_kind, bad_ids, bad_checksum, damaged, chat_zip, manual, unsafe, log_zip):
+            self.assertTrue(path.exists(), path.name)
+        self.assertIsNotNone(self.jobs.get(active["id"]))
+
+    def test_expiry_refuses_symlink_zip_and_archive_directory(self):
+        self.job("archived", 8)
+        archive = self.jobs.rotate(RotationLimits(), NOW)
+        outside = self.root / "outside.zip"
+        archive.rename(outside)
+        try:
+            archive.symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"Cannot create test symlink: {exc}")
+        with self.assertLogs("rotation", "WARNING"):
+            self.assertEqual(list(eligible_job_archives(archive.parent, NOW + 30 * DAY)), [])
+        self.assertTrue(archive.is_symlink())
+        self.assertTrue(outside.is_file())
+        alias = self.root / "linked-archive"
+        alias.symlink_to(archive.parent, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Unsafe rotation archive directory"):
+            list(eligible_job_archives(alias, NOW + 30 * DAY))
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory junctions")
+    def test_maintenance_refuses_archive_directory_junction(self):
+        import _winapi
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        directory = self.root / "archive"
+        _winapi.CreateJunction(str(outside), str(directory))
+        self.addCleanup(directory.rmdir)
+        job = self.job("archived", 40)
+        with self.assertRaisesRegex(ValueError, "Unsafe rotation archive directory"):
+            self.jobs.rotate(RotationLimits(), NOW)
+        with self.assertRaisesRegex(ValueError, "Unsafe rotation archive directory"):
+            self.jobs.expire_archives(NOW)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertIsNotNone(self.jobs.get(job["id"]))

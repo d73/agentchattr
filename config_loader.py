@@ -131,6 +131,10 @@ def load_config(root: Path | None = None) -> dict:
             if isinstance(values, dict):
                 config[local_only] = values
 
+        local_rotation = local.get("rotation", {})
+        if isinstance(local_rotation, dict) and "job_zip_retention_days" in local_rotation:
+            config.setdefault("rotation", {})["job_zip_retention_days"] = local_rotation["job_zip_retention_days"]
+
         plugins = local.get("plugins", {})
         if not isinstance(plugins, dict):
             print("  Warning: Ignoring [plugins]: it must be a table")
