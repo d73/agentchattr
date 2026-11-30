@@ -18,6 +18,7 @@ from job_reopen import ReopenConflict, create_request, record_decision
 log = logging.getLogger(__name__)
 
 MAX_JOB_BODY_LENGTH = 1000
+MAX_ASSIGNMENT_SUMMARY_LENGTH = 200
 
 _PUBLIC_JOB_FIELDS = frozenset({
     "id", "uid", "type", "title", "body", "status", "lifecycle", "channel",
@@ -366,14 +367,19 @@ class JobStore:
 
     def assign(self, job_id: int | None, *, channel: str, assigned_by: str, assigned_by_identity_id: str,
                assignee_identity_id: str, assignee_name: str, instructions: str,
-               title: str | None = None) -> dict | None:
+               title: str | None = None, spec: str | None = None) -> dict | None:
         """Create or reassign a creator-owned To Do Job with one bound invitation."""
         if not all(isinstance(value, str) and value.strip() for value in
                    (channel, assigned_by, assigned_by_identity_id, assignee_identity_id, assignee_name, instructions)):
             raise ValueError("Job assignment fields must be nonempty text")
         instructions = instructions.strip()
-        if len(instructions) > MAX_JOB_BODY_LENGTH:
+        if spec is None and len(instructions) > MAX_JOB_BODY_LENGTH:
             raise ValueError(f"Job instructions are limited to {MAX_JOB_BODY_LENGTH} characters")
+        if spec is not None:
+            if not isinstance(spec, str) or not spec.strip():
+                raise ValueError("Job spec must be nonblank text")
+            if len(instructions) > MAX_ASSIGNMENT_SUMMARY_LENGTH:
+                raise ValueError(f"Job assignment summary is limited to {MAX_ASSIGNMENT_SUMMARY_LENGTH} characters")
         if job_id is None and (not isinstance(title, str) or not title.strip()):
             raise ValueError("A title is required to create an assigned Job")
         if job_id is not None and (type(job_id) is not int or job_id < 1 or title is not None):
@@ -395,17 +401,29 @@ class JobStore:
                     raise AssignmentConflict("Only the verified Job creator can reassign it")
                 if job["lifecycle"]["core_id"] != TODO or current["state"] not in ("pending", "declined"):
                     raise AssignmentConflict("Only pending or declined To Do assignments can be reassigned")
+                spec_id = current.get("spec_message_id")
+                current_spec = job["messages"][spec_id]["text"] if spec_id is not None else None
                 if (self._assignment_is_pending(job) and current["assignee_identity_id"] == assignee_identity_id
-                        and current["instructions"] == instructions):
+                        and current["instructions"] == instructions and current_spec == spec):
                     return self._snapshot(job)
 
             assignment_id = assignment["assignment_id"]
-            invitation = self._assignment_message(
-                job, assignment, assignment_id,
-                f"You have been assigned this Job. Accept or decline assignment {assignment_id} for Job #{job['id']}.",
+            new_messages = []
+            next_message_id = len(job["messages"])
+            invitation_text = (
+                f"You have been assigned this Job. Accept or decline assignment {assignment_id} for Job #{job['id']}."
             )
+            if spec is not None:
+                spec_message = self._new_message(next_message_id, assigned_by, spec)
+                spec_message["sender_identity"] = assigned_by_identity_id
+                new_messages.append(spec_message)
+                assignment["spec_message_id"] = next_message_id
+                next_message_id += 1
+                invitation_text += f"\n\nSummary: {self._assignment_work_text(assignment)}"
+            invitation = self._assignment_message(next_message_id, assignment, assignment_id, invitation_text)
+            new_messages.append(invitation)
             changes = {"assignment": assignment, "assignee": assignee_name, "updated_at": invitation["timestamp"],
-                       "messages": [*job["messages"], invitation]}
+                       "messages": [*job["messages"], *new_messages]}
             if job_id is None:
                 job.update(changes)
                 self._save_new_job_locked(job)
@@ -413,7 +431,8 @@ class JobStore:
                 self._save_job_update_locked(job, changes)
             result = self._snapshot(job)
         self._fire("create" if job_id is None else "update", result)
-        self._fire("message", {"job_id": result["id"], "message": dict(invitation, job_id=result["id"])})
+        for message in new_messages:
+            self._fire("message", {"job_id": result["id"], "message": dict(message, job_id=result["id"])})
         return result
 
     def accept(self, job_id: int, assignment_id: str, *, assignee_identity_id: str, channel: str) -> dict | None:
@@ -448,12 +467,23 @@ class JobStore:
                 and job["assignee"] == assignment["assignee_name"])
 
     @staticmethod
-    def _assignment_message(job, assignment, uid, text):
-        return {"id": len(job["messages"]), "uid": uid, "sender": assignment["assigned_by"],
-                "sender_identity": assignment["assigned_by_identity_id"], "text": text,
-                "time": time.strftime("%H:%M:%S"), "timestamp": time.time(), "attachments": [],
-                "recipient": assignment["assignee_name"],
-                "recipient_identity": assignment["assignee_identity_id"]}
+    def _new_message(message_id, sender, text, *, uid=None, timestamp=None, time_str=None, attachments=None):
+        return {"id": message_id, "uid": uid or str(uuid.uuid4()), "sender": sender, "text": text,
+                "time": time_str or time.strftime("%H:%M:%S"),
+                "timestamp": timestamp if timestamp is not None else time.time(), "attachments": attachments or []}
+
+    def _assignment_message(self, message_id, assignment, uid, text):
+        message = self._new_message(message_id, assignment["assigned_by"], text, uid=uid)
+        message.update(sender_identity=assignment["assigned_by_identity_id"], recipient=assignment["assignee_name"],
+                       recipient_identity=assignment["assignee_identity_id"])
+        return message
+
+    @staticmethod
+    def _assignment_work_text(assignment):
+        instructions = assignment["instructions"]
+        if "spec_message_id" in assignment:
+            instructions += f"\n\nRead the full spec in Job thread message #{assignment['spec_message_id']}."
+        return instructions
 
     def _save_job_update_locked(self, job, changes):
         previous = dict(job)
@@ -485,7 +515,9 @@ class JobStore:
             if state == "accepted":
                 dispatch_id = str(uuid.uuid4())
                 assignment["dispatch_id"] = dispatch_id
-                message = self._assignment_message(job, assignment, dispatch_id, assignment["instructions"])
+                message = self._assignment_message(
+                    len(job["messages"]), assignment, dispatch_id, self._assignment_work_text(assignment),
+                )
                 updated = next_lifecycle(job["lifecycle"], "start", "assigned_agent")
                 result = self._commit_lifecycle_locked(
                     job, updated, "start", identity_id, "assigned_agent", dispatch_id, None,
@@ -807,17 +839,8 @@ class JobStore:
                 if a["id"] == job_id:
                     if expected_scope and any(a.get(key) != value for key, value in expected_scope.items()):
                         return None
-                    msg_id = len(a["messages"])
-                    ts = timestamp if timestamp is not None else time.time()
-                    msg = {
-                        "id": msg_id,
-                        "uid": uid or str(uuid.uuid4()),
-                        "sender": sender,
-                        "text": text.strip(),
-                        "time": time_str or time.strftime("%H:%M:%S"),
-                        "timestamp": ts,
-                        "attachments": attachments or [],
-                    }
+                    msg = self._new_message(len(a["messages"]), sender, text.strip(), uid=uid, timestamp=timestamp,
+                                            time_str=time_str, attachments=attachments)
                     if msg_type != "chat":
                         msg["type"] = msg_type
                     if msg_type == "suggestion" and archived_resolution in ("accepted", "dismissed"):
