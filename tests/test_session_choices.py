@@ -112,6 +112,16 @@ class SessionChoiceTests(unittest.TestCase):
         assert len(replies) == 1
         assert sessions.get(1)['state'] == 'waiting'
 
+    def test_inactive_bound_decision_cannot_be_resolved_as_an_ordinary_choice(self):
+        _, messages, _, _, _ = self.fixture
+        metadata = {"choices": ["Blue", "Green"], "resolved": False, "legacy_binding": {"job_id": 7}}
+        question = messages.add("system", "Historical decision", msg_type="decision",
+                                sender_kind="system", metadata=metadata)
+
+        self.assertEqual(answer(question).status_code, 409)
+        self.assertEqual(messages.get_by_id(question["id"])["metadata"], metadata)
+        self.assertFalse(any(msg.get("reply_to") == question["id"] for msg in messages.get_recent()))
+
     def test_old_choice_cannot_answer_current_question(self):
         sessions, messages, engine, trigger, timers = self.fixture
         old_question = ask(messages)

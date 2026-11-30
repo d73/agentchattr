@@ -2402,8 +2402,12 @@ async def resolve_decision(msg_id: int, request: Request):
             error = ("not a decision message", 400)
         else:
             meta = msg.get("metadata") or {}
-            if "job_reopen" in meta:
+            if not isinstance(meta, dict):
+                error = ("invalid decision metadata", 400)
+            elif "job_reopen" in meta:
                 error = ("use the bound Job reopen decision endpoint", 409)
+            elif meta.keys() - {"choices", "resolved", "chosen"}:
+                error = ("this decision has no active handler", 409)
             elif meta.get("resolved"):
                 error = ("already resolved", 400)
             else:
