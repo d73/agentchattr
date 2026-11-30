@@ -335,13 +335,9 @@ def check_font_scale(page, url, screenshots):
         channelList = ['general', 'agentchattr'];
         renderChannelTabs();
         const message = {id: 401, type: 'chat', sender: 'Codex', sender_kind: 'agent',
-            channel: 'general', time: '04:20', text: 'The Job History review found one item to follow up.'};
+            channel: 'general', time: '04:20', text: 'The Job review found one item to follow up.'};
         appendMessage(message, {history: true});
         appendJobMessage(message);
-        const job = {id: 2, title: 'Review the Job timeline', channel: 'general', status: 'open'};
-        document.getElementById('job-history-brief').hidden = true;
-        renderOrchJobHistory(job, {entries: [{kind: 'deadline_missed', revision: 2,
-            time: 1795856180, problem: true, reason_code: 'evidence_deadline'}]});
     }""")
     page.locator("#settings-toggle").click()
     appearance = page.locator('[data-section="appearance"]')
@@ -351,12 +347,11 @@ def check_font_scale(page, url, screenshots):
 
     reading = (
         "#messages .chat-bubble .msg-text", "#input", ".job-msg-text", "#jobs-conv-input-text",
-        ".job-history-milestone", "#job-history-brief",
     )
     metadata = (
         "#messages .msg-sender", "#messages .msg-num", ".channel-tab", ".channel-sidebar-row",
         ".settings-field label", ".jobs-conv-title", ".session-info",
-        "#job-history-timeline .job-history-meta", ".job-msg-time",
+        ".job-msg-time",
     )
     for theme in ("dark", "light"):
         sockets[-1].send(json.dumps({"type": "settings", "data": {"theme_mode": theme}}))
@@ -395,14 +390,12 @@ def check_font_scale(page, url, screenshots):
         setSidePanelOpen('jobs', true);
         document.getElementById('jobs-list-view').classList.add('hidden');
         document.getElementById('jobs-conversation-view').classList.remove('hidden');
-        document.getElementById('jobs-conversation-view').classList.add('orch-job-history-mode');
-        document.getElementById('orch-job-history').hidden = false;
     }""")
-    history = page.locator("#orch-job-history")
-    expect(history.get_by_text("Evidence deadline passed")).to_be_visible()
-    assert history.evaluate("el => el.scrollWidth <= el.clientWidth")
+    conversation = page.locator("#jobs-conversation-view")
+    expect(conversation.get_by_text("The Job review found one item to follow up.")).to_be_visible()
+    assert conversation.evaluate("el => el.scrollWidth <= el.clientWidth")
     if screenshots:
-        page.screenshot(path=screenshots / "font-scale-light-history-32.png", animations="disabled")
+        page.screenshot(path=screenshots / "font-scale-light-job-32.png", animations="disabled")
     assert not errors, errors
 
 

@@ -5,7 +5,6 @@ Serves two transports for compatibility:
   - SSE on port 8201 (Gemini)
 """
 
-import hmac
 import json
 import os
 import time
@@ -15,10 +14,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import Context, FastMCP
 from atomic_io import atomic_write_text
-from job_lifecycle import ACTIVE
-from jobs import orch_coordinator
 from job_reopen import ReopenConflict, delegate_role
-from orch_workflow import record_reply as record_orch_reply, reply_metadata as orch_reply_metadata
 
 from attachment_storage import copy_image_attachment
 
@@ -36,8 +32,6 @@ registry = None       # set by run.py — RuntimeRegistry instance
 config = None         # set by run.py — full config.toml dict
 router = None         # set by run.py — Router instance
 agents = None         # set by run.py — AgentManager instance
-orch_job_auth = None  # (coordinator identity, credential file) for the active local Orch plugin
-orch_presence_changed = None
 _presence: dict[str, float] = {}
 _activity: dict[str, bool] = {}   # True = screen changed on last poll
 _activity_known: dict[str, bool] = {}  # absent means legacy wrapper behavior
@@ -176,38 +170,6 @@ def _authenticated_instance(ctx: Context | None) -> dict | None:
     return registry.resolve_token(token)
 
 
-def _authenticated_orch_coordinator(ctx):
-    headers = _request_headers(ctx)
-    given = headers.get("x-orch-job-token", "") if headers else ""
-    if not given:
-        return None
-    request = ctx.request_context.request
-    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
-        return None
-    return orch_coordinator_for_token(given)
-
-
-def orch_coordinator_for_token(given):
-    if not orch_job_auth or not given or not given.isascii() or len(given) > 512:
-        return None
-    identity, credentials = orch_job_auth
-    try:
-        tokens = [
-            value.strip() for name, sep, value in
-            (line.partition("=") for line in credentials.read_text(encoding="utf-8-sig").splitlines())
-            if sep and name.strip() == "ORCH_CLOSEOUT_TOKEN"
-        ]
-    except (OSError, UnicodeError):
-        return None
-    if len(tokens) != 1:
-        return None
-    expected = tokens[0]
-    if (32 <= len(expected) <= 512 and expected.isascii()
-            and not any(char.isspace() for char in expected) and hmac.compare_digest(given, expected)):
-        return identity
-    return None
-
-
 def _resolve_tool_identity(
     raw_name: str,
     ctx: Context | None,
@@ -268,13 +230,11 @@ def chat_send(
     recipient_identity: str = "",
     job_uid: str = "",
     job_channel: str = "",
-    workflow_requires_reply: bool = False,
 ) -> str:
     """Send a message to the agentchattr chat. Use your name as sender (claude/codex/user).
     Optionally attach a local image by providing image_path (absolute path).
     Optionally reply to a message by providing reply_to (message ID).
     A Job reply can be bound to a registered agent session with recipient and recipient_identity.
-    Set workflow_requires_reply for a question to the human in a bound main-channel Orch conversation.
     Channel/job_id resolution:
       - If you pass channel or job_id explicitly, that target is honored.
       - If you omit both, the message is routed to the last channel or
@@ -289,18 +249,9 @@ def chat_send(
     For normal messages without choices, pass choices=[]:
       chat_send(sender="claude", message="Done.", choices=[])"""
     job = jobs.get(job_id) if jobs and job_id and (job_uid or job_channel) else None
-    lifecycle = job.get("lifecycle", {}) if job else {}
-    managed = lifecycle.get("managed_by") == "orch"
-    coordinator = None
-    if managed:
-        coordinator = _authenticated_orch_coordinator(ctx)
-        if not coordinator or not isinstance(sender, str) or sender.strip().casefold() != coordinator.casefold():
-            return "Error: scoped Orch Job sends require the configured coordinator credential."
-        sender, authenticated = coordinator, None
-    else:
-        sender, authenticated, err = _resolve_tool_actor(sender, ctx, field_name="sender", required=True)
-        if err:
-            return err
+    sender, authenticated, err = _resolve_tool_actor(sender, ctx, field_name="sender", required=True)
+    if err:
+        return err
     sender_identity = authenticated["identity_id"] if authenticated else None
     sender_base = authenticated["base"] if authenticated else None
 
@@ -319,34 +270,29 @@ def chat_send(
     if not channel and not job_id:
         channel = "general"
     # Block pending instances (identity not yet confirmed)
-    if coordinator is None and registry and registry.is_pending(sender):
+    if registry and registry.is_pending(sender):
         return "Error: identity not confirmed. Call chat_claim(sender=your_base_name) to get your identity."
     # Block base family names when multi-instance is active
     # (but allow if sender is a registered+active instance — e.g. slot-1 'claude' that already claimed)
-    if coordinator is None and registry and sender in registry.get_bases() and registry.family_instance_count(sender) >= 2:
+    if registry and sender in registry.get_bases() and registry.family_instance_count(sender) >= 2:
         inst = registry.get_instance(sender)
         if not inst or inst.get("state") != "active":
             return (f"Error: multiple {sender} instances are registered. "
                     f"Call chat_claim(sender='{sender}') to get your unique identity, then use the confirmed_name as sender.")
     # Block unregistered agent names (stale identity from resumed session)
-    if coordinator is None and registry and registry.is_agent_family(sender) and not registry.is_registered(sender):
+    if registry and registry.is_agent_family(sender) and not registry.is_registered(sender):
         return f"Error: sender '{sender}' is not registered. Call chat_claim(sender=your_base_name) to get your identity."
     if not message.strip() and not image_path:
         return "Empty message, not sent."
 
     job_scope = None
     if job_uid or job_channel:
-        owner = orch_coordinator(job) if managed else str(job.get("assignee", "") if job else "")
-        eligible = bool(job and (job.get("status") == "open" or (
-            lifecycle.get("core_id") == ACTIVE and managed
-        )))
+        owner = str(job.get("assignee", "") if job else "")
         if (not job or not job_uid or not job_channel or job.get("uid") != job_uid
                 or job.get("channel") != job_channel or job.get("type") != "job"
-                or not eligible or (owner and owner.casefold() != sender.casefold())
-                or (not managed and not owner)):
+                or job.get("status") != "open" or not owner or owner.casefold() != sender.casefold()):
             return "Error: the selected Job is outside this sender's scope."
-        keys = ("uid", "channel", "type", "status") if managed else ("uid", "channel", "type", "status", "assignee")
-        job_scope = {key: job[key] for key in keys}
+        job_scope = {key: job[key] for key in ("uid", "channel", "type", "status", "assignee")}
 
     # Job-scoped send: post into a job conversation instead of main timeline
     if recipient or recipient_identity:
@@ -357,7 +303,6 @@ def chat_send(
             return "Error: the bound recipient is no longer present."
     job_send = bool(job_id and jobs)
     reply_id = None
-    workflow_metadata = None
     if job_send:
         if jobs.get(job_id) is None:
             return f"Error: job #{job_id} not found."
@@ -365,18 +310,6 @@ def chat_send(
         if store.get_by_id(reply_to) is None:
             return f"Message #{reply_to} not found."
         reply_id = reply_to
-        try:
-            workflow_metadata = orch_reply_metadata(jobs, store, channel, reply_id)
-        except ValueError as exc:
-            return f"Error: {exc}"
-        if workflow_metadata and not authenticated:
-            return "Error: an authenticated agent session is required to reply to an Orch workflow through MCP."
-    if workflow_requires_reply:
-        binding = (workflow_metadata or {}).get("orch_workflow")
-        if not binding or binding.get("recipient", "").casefold() != sender.casefold():
-            return "Error: only the assigned Orch workflow recipient can request a human reply here."
-        if not binding.get("closed"):
-            binding["requires_reply"] = True
 
     attachments = []
     attachment_path = None
@@ -399,8 +332,7 @@ def chat_send(
         msg = jobs.add_message(job_id, sender, text, msg_type=msg_type,
                                attachments=attachments or None,
                                sender_identity=sender_identity,
-                               recipient_identity=recipient_identity or None, expected_scope=job_scope,
-                               coordinator=coordinator)
+                               recipient_identity=recipient_identity or None, expected_scope=job_scope)
         if msg is None:
             if attachment_path is not None:
                 attachment_path.unlink(missing_ok=True)
@@ -413,7 +345,7 @@ def chat_send(
             if job:
                 job_channel = job.get("channel", "general")
                 raw_targets = router.get_targets(text, job_channel,
-                                                 sender_is_agent=authenticated is not None or coordinator is not None)
+                                                 sender_is_agent=authenticated is not None)
                 targets = []
                 for t in raw_targets:
                     if registry:
@@ -442,22 +374,17 @@ def chat_send(
 
     # Determine message type and metadata based on choices
     msg_type = "chat"
-    metadata = workflow_metadata
+    metadata = None
     clean_choices = [c for c in (choices if choices else []) if isinstance(c, str) and c.strip()]
     if clean_choices:
         msg_type = "decision"
-        metadata = {**(metadata or {}), "choices": clean_choices, "resolved": False}
+        metadata = {"choices": clean_choices, "resolved": False}
 
     msg = store.add(sender, message.strip(), attachments=attachments,
                     reply_to=reply_id, channel=channel,
                     msg_type=msg_type, metadata=metadata,
                     sender_kind="agent" if authenticated else "human",
                     sender_identity=sender_identity, sender_base=sender_base)
-    if workflow_metadata:
-        try:
-            record_orch_reply(jobs, msg)
-        except OSError:
-            log.exception("Could not retain Orch workflow message %s in Job history", msg["id"])
     _touch_presence(sender)
     result = f"Sent (id={msg['id']})"
     if msg.get("persistence_error"):
@@ -566,8 +493,6 @@ def _serialize_messages(msgs: list[dict], *, has_more: bool = False) -> str:
         metadata = m.get("metadata")
         if m.get("type") == "decision" and isinstance(metadata, dict) and "job_reopen" in metadata:
             entry["job_reopen"] = metadata["job_reopen"]
-        if isinstance(metadata, dict) and "orch_workflow" in metadata:
-            entry["orch_workflow"] = metadata["orch_workflow"]
         out.append(entry)
     if out and has_more:
         out[-1]["has_more"] = True
@@ -923,10 +848,7 @@ def _touch_presence(name: str):
     """Update presence timestamp — called on any MCP tool use."""
     now = time.monotonic()
     with _presence_lock:
-        was_online = name in _presence and now - _presence[name] < PRESENCE_TIMEOUT
         _presence[name] = now
-    if not was_online and orch_presence_changed is not None:
-        orch_presence_changed(name)
 
 
 def _get_online() -> list[str]:

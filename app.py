@@ -10,7 +10,6 @@ import sys
 import threading
 import uuid
 import logging
-import sqlite3
 import time
 import shutil
 from pathlib import Path
@@ -27,7 +26,7 @@ from summaries import SummaryStore
 from jobs import JobStore
 from job_reopen import ReopenConflict
 from schedules import ScheduleStore, parse_schedule_spec
-from router import Router, without_code
+from router import Router
 from agents import AgentTrigger, PROPOSAL_WRITER_BASES
 from registry import RuntimeRegistry, sanitize_chat_id
 from role_labels import PRESET_ROLES, validate_role_label
@@ -36,10 +35,6 @@ from session_engine import SessionEngine
 from plugin_host import ASSET_PREFIX
 from operator_auth import verify_operator
 from readiness import WEB_READY_PATH, is_loopback_request
-from orch_events import RESET_PATH, forwarded
-from orch_workflow import history as orch_history, history_context as orch_history_context
-from orch_workflow import history_event_context as orch_history_event_context
-from orch_workflow import record_reply as record_orch_reply, reply_metadata as orch_reply_metadata
 
 log = logging.getLogger(__name__)
 
@@ -78,7 +73,6 @@ DEFAULT_THEME_PALETTE = "indigo"
 THEME_MODES = (DEFAULT_THEME_MODE, "light", "auto")
 THEME_PALETTES = (DEFAULT_THEME_PALETTE, "green", "blue", "amber")
 _AGENT_IDENTITY_RE = _re.compile(r"[0-9a-f]{32}")
-_WORKFLOW_PILL_KEY_RE = _re.compile(r"orch:[a-z][a-z0-9_]{0,39}")
 _MAX_AGENT_PILL_ORDER = 4096
 DEFAULT_TOOLBAR_ORDER = (
     "jobs-toggle", "schedules-toggle", "rules-toggle",
@@ -115,9 +109,7 @@ room_settings: dict = {
 def _clean_agent_pill_order(raw: object) -> list[str] | None:
     if not isinstance(raw, list) or len(raw) > _MAX_AGENT_PILL_ORDER:
         return None
-    if any(not isinstance(identity, str) or not (
-        _AGENT_IDENTITY_RE.fullmatch(identity) or _WORKFLOW_PILL_KEY_RE.fullmatch(identity)
-    ) for identity in raw):
+    if any(not isinstance(identity, str) or not _AGENT_IDENTITY_RE.fullmatch(identity) for identity in raw):
         return None
     return list(dict.fromkeys(raw))
 
@@ -356,7 +348,12 @@ def _load_settings():
         room_settings["theme_mode"] = DEFAULT_THEME_MODE
     if room_settings.get("theme_palette") not in THEME_PALETTES:
         room_settings["theme_palette"] = DEFAULT_THEME_PALETTE
-    room_settings["agent_pill_order"] = _clean_agent_pill_order(room_settings.get("agent_pill_order")) or []
+    saved_pill_order = room_settings.get("agent_pill_order")
+    if isinstance(saved_pill_order, list) and len(saved_pill_order) <= _MAX_AGENT_PILL_ORDER:
+        # Retired virtual pills used namespaced keys. Preserve the registered agent order.
+        saved_pill_order = [identity for identity in saved_pill_order
+                            if not (isinstance(identity, str) and ":" in identity)]
+    room_settings["agent_pill_order"] = _clean_agent_pill_order(saved_pill_order) or []
     room_settings["toolbar_order"] = (
         _normalize_toolbar_order(room_settings.get("toolbar_order")) or list(DEFAULT_TOOLBAR_ORDER)
     )
@@ -558,9 +555,6 @@ def _install_security_middleware(token: str, cfg: dict):
                 return await call_next(request)
 
             plugins = getattr(request.app.state, "plugins", None)
-            if (request.method == "GET" and path == RESET_PATH
-                    and getattr(request.app.state, "orch_events", None) is not None):
-                return await call_next(request)
             if plugins is not None:
                 if request.method in {"GET", "HEAD"} and path.startswith(ASSET_PREFIX):
                     return await call_next(request)
@@ -989,12 +983,6 @@ def _on_rule_change(action: str, rule: dict):
 
 def _on_job_change(action: str, data: dict):
     """Called from any thread when a job changes."""
-    orch_events = getattr(app.state, "orch_events", None)
-    if orch_events is not None:
-        try:
-            orch_events.job_changed(action, data)
-        except Exception:
-            log.exception("Could not publish Orch Job wake hint")
     if action == "decision":
         return
     if _event_loop is None:
@@ -1147,8 +1135,7 @@ async def _handle_new_message(msg: dict):
     sender_identity = msg.get("sender_identity")
     sender_base = msg.get("sender_base")
     sender_is_agent = sender_kind == "agent"
-    orch_events = getattr(app.state, "orch_events", None)
-    if sender_kind not in ("human", "agent") or (orch_events is not None and orch_events.is_reset(text)):
+    if sender_kind not in ("human", "agent"):
         await broadcast(msg)
         return
 
@@ -1191,9 +1178,6 @@ async def _handle_new_message(msg: dict):
 
     # Summary cards are channel history, not new requests to their mentions.
     if msg_type == "summary":
-        return
-    workflow = (msg.get("metadata") or {}).get("orch_workflow")
-    if workflow and workflow.get("closed"):
         return
 
     # Check for slash commands — use stripped text (sans @mentions)
@@ -1311,20 +1295,11 @@ async def _handle_new_message(msg: dict):
                            "errors": ["Invalid JSON in session block"], "valid": False},
             )
 
-    recipient = workflow and workflow.get("recipient")
-    if recipient and (not sender_is_agent or workflow["prompt_id"] == msg.get("id")):
-        raw_targets = [recipient]
-    else:
-        raw_targets = router.get_targets(
-            text, channel, sender_is_agent=sender_is_agent,
-            allow_default=not workflow and not (msg_type == "chat" and _has_orch_mention(text)),
-        )
+    raw_targets = router.get_targets(text, channel, sender_is_agent=sender_is_agent)
     # Resolve base family names to actual registered instances
     # e.g. 'claude' → 'claude-prime' when slot-1 was renamed
     targets = []
     for t in raw_targets:
-        if t == "orch":
-            continue
         if registry:
             targets.extend(registry.resolve_to_instances(t))
         else:
@@ -1462,9 +1437,6 @@ async def broadcast(msg: dict):
 
 async def broadcast_status():
     status = agents.get_status()
-    orch_events = getattr(app.state, "orch_events", None)
-    if orch_events is not None and registry is not None:
-        orch_events.roster_changed(registry.get_all(), status)
     status["paused"] = any(router.is_paused(ch) for ch in room_settings.get("channels", ["general"]))
     data = json.dumps({"type": "status", "data": status})
     await _broadcast(data)
@@ -1634,23 +1606,6 @@ async def _initialize_websocket(websocket: WebSocket):
     await broadcast_status()
 
 
-async def _record_browser_orch_reset(websocket, token, events, text, channel, attachments):
-    origin = websocket.headers.get("origin", "")
-    port = config.get("server", {}).get("port", 8300)
-    actor = verify_operator(websocket, config, session_token, browser_token=token,
-                            room_username=room_settings.get("username", "user"))
-    if (not actor or forwarded(websocket.headers) or not _origin_allowed(origin, port)
-            or channel not in room_settings.get("channels", ["general"])
-            or not events.covers_channel(channel) or attachments):
-        await _send_ws_frame(websocket, json.dumps({
-            "type": "message_error", "error": "Orch reset requires a local browser in a scoped channel",
-        }))
-        return
-    message = store.add(actor, text, channel=channel, sender_kind="human",
-                        uid=str(uuid.uuid4()), once=True)
-    events.record_reset(message, actor)
-
-
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     # --- Security: validate session token on WebSocket connect ---
@@ -1679,17 +1634,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 if not text and not attachments:
                     continue
 
-                orch_events = getattr(app.state, "orch_events", None)
-                if orch_events is not None and orch_events.is_reset(text):
-                    try:
-                        await _record_browser_orch_reset(websocket, token, orch_events, text, channel, attachments)
-                    except (OSError, sqlite3.Error):
-                        log.exception("Could not persist Orch reset command")
-                        await _send_ws_frame(websocket, json.dumps({
-                            "type": "message_error", "error": "Could not persist Orch reset command",
-                        }))
-                    continue
-
                 # Command handling
                 if text.startswith("/"):
                     cmd_parts = text.split()
@@ -1715,20 +1659,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 if reply_to is not None:
                     reply_to = int(reply_to)
 
-                try:
-                    metadata = orch_reply_metadata(jobs, store, channel, reply_to)
-                except ValueError as exc:
-                    await _send_ws_frame(websocket, json.dumps({"type": "message_error", "error": str(exc)}))
-                    continue
-                if metadata:
-                    sender = room_settings.get("username", "user")
-                message = store.add(sender, text, attachments=attachments, reply_to=reply_to,
-                                    channel=channel, metadata=metadata, sender_kind="human")
-                try:
-                    record_orch_reply(jobs, message)
-                    _offer_orch_intake(message)
-                except OSError:
-                    log.exception("Could not persist Orch history or intake for message %s", message["id"])
+                store.add(sender, text, attachments=attachments, reply_to=reply_to,
+                          channel=channel, sender_kind="human")
 
             elif event.get("type") == "delete":
                 ids = event.get("ids", [])
@@ -2470,12 +2402,12 @@ async def resolve_decision(msg_id: int, request: Request):
             error = ("not a decision message", 400)
         else:
             meta = msg.get("metadata") or {}
-            if "orch_gate" in meta:
-                error = ("Orch gate decisions require operator approval", 403)
+            if not isinstance(meta, dict):
+                error = ("invalid decision metadata", 400)
             elif "job_reopen" in meta:
                 error = ("use the bound Job reopen decision endpoint", 409)
-            elif "orch_intake" in meta:
-                error = ("use the Orch intake endpoint for this card", 409)
+            elif meta.keys() - {"choices", "resolved", "chosen"}:
+                error = ("this decision has no active handler", 409)
             elif meta.get("resolved"):
                 error = ("already resolved", 400)
             else:
@@ -2500,9 +2432,6 @@ async def resolve_decision(msg_id: int, request: Request):
                         raise OSError(exc.errno, f"Could not save decision: {exc}", str(store._path.resolve())) from exc
     if error:
         return JSONResponse({"error": error[0]}, status_code=error[1])
-    orch_events = getattr(app.state, "orch_events", None)
-    if orch_events is not None:
-        orch_events.decision_resolved(msg)
     # Post the chosen answer as a regular chat message tagged @sender
     username = room_settings.get("username", "user")
     metadata = None
@@ -2512,12 +2441,8 @@ async def resolve_decision(msg_id: int, request: Request):
         metadata = {"decision_author_identity": sender_identity}
     reply_text = f"@{sender} {chosen}" if sender else chosen
     try:
-        bound = orch_reply_metadata(jobs, store, channel, msg_id)
-        if bound:
-            metadata = {**(metadata or {}), **bound}
-        reply = store.add(username, reply_text, reply_to=msg_id, channel=channel,
-                          sender_kind="human", metadata=metadata)
-        record_orch_reply(jobs, reply)
+        store.add(username, reply_text, reply_to=msg_id, channel=channel,
+                  sender_kind="human", metadata=metadata)
     except Exception:
         import traceback; traceback.print_exc()
     # Broadcast updated decision card so the UI swaps buttons to resolved state
@@ -2525,59 +2450,6 @@ async def resolve_decision(msg_id: int, request: Request):
     if updated:
         await _broadcast(json.dumps({"type": "message_update", "message": updated}))
     return {"ok": True, "chosen": chosen}
-
-
-@app.post("/api/jobs/{job_uid}/orch-gates/{decision_id}/resolve")
-async def resolve_orch_gate(job_uid: str, decision_id: int, request: Request):
-    """Record a local browser choice for the exact current gate."""
-    actor = verify_operator(
-        request, config, session_token,
-        room_username=room_settings.get("username", "user"),
-        is_host_interface=is_local_client,
-    )
-    if actor is None:
-        return JSONResponse({"error": "local browser session required"}, status_code=403)
-    try:
-        body = await request.json()
-    except ValueError:
-        body = None
-    if not isinstance(body, dict):
-        return JSONResponse({"error": "invalid gate decision"}, status_code=400)
-    gate, revision, choice = (body.get(key) for key in ("gate", "revision", "choice"))
-    if (not isinstance(gate, str) or not gate or type(revision) is not int or revision < 1
-            or not isinstance(choice, str) or not choice or decision_id < 0):
-        return JSONResponse({"error": "invalid gate decision"}, status_code=400)
-
-    decision = jobs.resolve_orch_gate(job_uid, decision_id=decision_id, gate=gate,
-                                     revision=revision, choice=choice, actor=actor)
-    if decision is None:
-        return JSONResponse({"error": "gate decision is stale, conflicting, or out of scope"}, status_code=409)
-    try:
-        updated = store.project_orch_gate_decision(decision)
-    except OSError:
-        # The Job record is authoritative. A retry can repair the display without reapplying the choice.
-        log.exception("Could not update the Orch gate card %s", decision_id)
-    else:
-        if updated:
-            await _broadcast(json.dumps({"type": "message_update", "message": updated}))
-    return decision
-
-
-@app.get(RESET_PATH)
-async def read_orch_reset_commands(request: Request, after_message_id: int = -1):
-    from mcp_bridge import orch_coordinator_for_token
-
-    events = getattr(request.app.state, "orch_events", None)
-    if events is None:
-        return JSONResponse({"error": "Orch reset receipts are unavailable"}, status_code=404)
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if (request.client is None or request.client.host not in ("127.0.0.1", "::1")
-            or forwarded(request.headers) or scheme != "Bearer"
-            or orch_coordinator_for_token(token) != events.coordinator):
-        return JSONResponse({"error": "Orch service credential required"}, status_code=403)
-    if not -1 <= after_message_id < 2**63:
-        return JSONResponse({"error": "Invalid reset receipt cursor"}, status_code=400)
-    return JSONResponse(events.reset_ids(after_message_id), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/messages/{msg_id}/resolve_rule_proposal")
@@ -2706,14 +2578,6 @@ async def trigger_agent_silent(request: Request):
     return {"ok": True, "triggered": targets}
 
 
-_ORCH_INTAKE_CHOICE = "Create Orch Job"
-_ORCH_MENTION = _re.compile(r"(?<![\w@])@orch(?![\w-]|\.[\w-])", _re.IGNORECASE)
-
-
-def _has_orch_mention(text):
-    return _ORCH_MENTION.search(without_code(text)) is not None
-
-
 def _job_source_message(msg_id):
     return store.get_by_id(msg_id) if type(msg_id) is int and msg_id >= 0 else None
 
@@ -2745,91 +2609,9 @@ def _get_source_job(source):
     return None
 
 
-def _offer_orch_intake(message):
-    """Offer intake only for a message received through authenticated browser chat."""
-    if (message.get("sender_kind") != "human" or message.get("type") != "chat"
-            or (message.get("metadata") or {}).get("orch_workflow")
-            or not _has_orch_mention(message.get("text", ""))):
-        return
-    channel = message["channel"]
-    source = _job_source_message(message.get("reply_to"))
-    if source is None or source.get("channel", "general") != channel:
-        source = message
-    store.add(
-        "system", "Start an Orch Job from this conversation?",
-        msg_type="decision", channel=channel, reply_to=source["id"], sender_kind="system",
-        metadata={
-            "choices": [_ORCH_INTAKE_CHOICE],
-            "resolved": False,
-            "orch_intake": {"source_msg_id": source["id"], "source_msg_uid": source["uid"]},
-        },
-        uid=str(uuid.uuid5(uuid.NAMESPACE_URL, f"agentchattr:orch-intake:{message['uid']}")),
-        once=True,
-    )
-
-
 def _post_job_breadcrumb(job):
     store.add(job["created_by"], f"Job created: {job['title']}", msg_type="job_created",
               channel=job["channel"], metadata={"job_id": job["id"]}, sender_kind="human")
-
-
-@app.post("/api/jobs/orch-intake")
-async def confirm_orch_intake(request: Request):
-    """Create or open the Job for a source message, through either browser entry point."""
-    if _extract_agent_token(request):
-        return JSONResponse({"error": "a browser session is required"}, status_code=403)
-    try:
-        body = await request.json()
-    except ValueError:
-        body = None
-    if not isinstance(body, dict):
-        return JSONResponse({"error": "invalid intake request"}, status_code=400)
-    if body.get("proposal_writer", "orch") != "orch":
-        return JSONResponse({"error": "named proposal writers use the manual proposal flow"}, status_code=400)
-    source = _job_source_message(body.get("source_msg_id"))
-    if source is None:
-        return JSONResponse({"error": "source message not found"}, status_code=404)
-    channel = source.get("channel", "general")
-    if channel not in room_settings.get("channels", ["general"]):
-        return JSONResponse({"error": "source channel not found"}, status_code=404)
-
-    card = None
-    if "card_msg_id" in body:
-        card = _job_source_message(body["card_msg_id"])
-        meta = (card.get("metadata") or {}) if card else {}
-        binding = meta.get("orch_intake")
-        if (not card or card.get("type") != "decision" or card.get("sender_kind") != "system"
-                or card.get("channel") != channel or not isinstance(binding, dict)
-                or binding.get("source_msg_id") != source["id"]
-                or binding.get("source_msg_uid") != source["uid"]
-                or meta.get("choices") != [_ORCH_INTAKE_CHOICE]):
-            return JSONResponse({"error": "invalid Orch intake card"}, status_code=409)
-
-    job = _get_source_job(source)
-    if card and meta.get("resolved") and (not job or meta.get("job_uid") != job["uid"]):
-        return JSONResponse({"error": "the Job linked to this card is no longer available"}, status_code=409)
-    created = False
-    if job is None:
-        text = source.get("text", "").strip()
-        title = _ORCH_MENTION.sub("", text.splitlines()[0]).strip() if text else ""
-        candidate_uid = str(uuid.uuid4())
-        job = jobs.create(
-            title or f"Conversation message #{source['id']}", "job", channel,
-            room_settings.get("username", "user"), anchor_msg_id=source["id"], body=text,
-            uid=candidate_uid, source_msg_id=source["id"], managed_by="orch",
-            proposal_writer="orch",
-        )
-        created = job["uid"] == candidate_uid
-        if created:
-            _post_job_breadcrumb(job)
-    if card and not meta.get("resolved"):
-        updated = store.update_message(card["id"], {"metadata": {
-            **meta, "chosen": _ORCH_INTAKE_CHOICE, "resolved": True,
-            "job_id": job["id"], "job_uid": job["uid"],
-        }})
-        if updated:
-            await _broadcast(json.dumps({"type": "message_update", "message": updated}))
-    return {"job": job, "created": created}
 
 
 @app.post("/api/jobs")
@@ -2900,8 +2682,6 @@ async def create_job(request: Request):
 async def update_job(job_id: int, request: Request):
     """Update a job's status, title, or assignee."""
     body = await request.json()
-    if _read_only_orch_job(job_id):
-        return _orch_history_read_only()
     result = None
     if "status" in body:
         result = jobs.update_status(job_id, body["status"])
@@ -2934,18 +2714,9 @@ async def create_job_reopen_request(job_id: int, request: Request):
         return JSONResponse({"error": str(exc)}, status_code=400)
     reopen = result["request"]
     job = result["job"]
-    parent_id = None
-    if job.get("orch_workflow_active"):
-        latest = orch_history(jobs, store, job["uid"])
-        candidates = [entry["message_id"] for entry in latest["entries"]
-                      if entry["kind"] == "closeout" and entry["message_id"] is not None]
-        parent_id = next(
-            (message_id for message_id in reversed(candidates) if store.get_by_id(message_id)),
-            job.get("source_msg_id"),
-        )
     card = store.add(
         "system", f"Job #{job_id} reopen request: {reopen['reason']}",
-        msg_type="decision", channel=job["channel"], sender_kind="system", reply_to=parent_id,
+        msg_type="decision", channel=job["channel"], sender_kind="system",
         metadata={"choices": ["Approve", "Decline", "Needs clarification"],
                   "job_reopen": {"job_id": job_id, "job_uid": reopen["job_uid"],
                                  "expected_version": reopen["job_version"], "request_id": reopen["id"]}},
@@ -2971,20 +2742,6 @@ async def decide_job_reopen_request(job_id: int, request_id: str, request: Reque
                                     role="owner", decision=body["decision"], source="local-browser")
     except ReopenConflict as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
-    reopen = result["request"]
-    if reopen["status"] != "pending" and result["job"].get("orch_workflow_active"):
-        card = store.get_by_uid(f"job-reopen-{request_id}")
-        if card:
-            metadata = card["metadata"]
-            if not metadata.get("resolved"):
-                metadata.update(resolved=True, chosen={"approved": "Approve", "declined": "Decline"}[reopen["status"]])
-                try:
-                    updated = store.update_message(card["id"], {"metadata": metadata})
-                except OSError:
-                    log.exception("Could not update Orch reopen card %s", card["id"])
-                else:
-                    if updated:
-                        await _broadcast(json.dumps({"type": "message_update", "message": updated}))
     return result
 
 
@@ -3009,30 +2766,10 @@ async def get_job_messages(job_id: int):
     return msgs
 
 
-@app.get("/api/jobs/{job_uid}/orch-history")
-async def get_orch_history(job_uid: str):
-    result = orch_history(jobs, store, job_uid)
-    return result if result is not None else JSONResponse({"error": "Orch Job not found"}, status_code=404)
-
-
-@app.get("/api/jobs/{job_uid}/orch-history/{message_id}")
-async def get_orch_history_context(job_uid: str, message_id: int):
-    result = orch_history_context(jobs, store, job_uid, message_id)
-    return result if result is not None else JSONResponse({"error": "Orch message not found"}, status_code=404)
-
-
-@app.get("/api/jobs/{job_uid}/orch-events/{event_id}")
-async def get_orch_history_event(job_uid: str, event_id: str):
-    result = orch_history_event_context(jobs, store, job_uid, event_id)
-    return result if result is not None else JSONResponse({"error": "Event unavailable"}, status_code=404)
-
-
 @app.post("/api/jobs/{job_id}/messages")
 async def post_job_message(job_id: int, request: Request):
     """Post a message to a job."""
     body = await request.json()
-    if _read_only_orch_job(job_id):
-        return _orch_history_read_only()
     text = body.get("text", "").strip()
     sender = body.get("sender", "user")
     attachments = body.get("attachments", [])
@@ -3074,8 +2811,6 @@ async def post_job_message(job_id: int, request: Request):
 @app.delete("/api/jobs/{job_id}/messages/{msg_id}")
 async def delete_job_message(job_id: int, msg_id: int):
     """Soft-delete a message in a job thread."""
-    if _read_only_orch_job(job_id):
-        return _orch_history_read_only()
     result = jobs.delete_message(job_id, msg_id)
     if result is None:
         return JSONResponse({"error": "not found"}, status_code=404)
@@ -3090,8 +2825,6 @@ async def resolve_job_message(job_id: int, msg_index: int, request: Request):
     job = jobs.get(job_id)
     if not job:
         return JSONResponse({"error": "not found"}, status_code=404)
-    if job.get("orch_workflow_active"):
-        return _orch_history_read_only()
     msgs = job.get("messages", [])
     if msg_index < 0 or msg_index >= len(msgs):
         return JSONResponse({"error": "invalid message index"}, status_code=400)
@@ -3106,19 +2839,9 @@ async def resolve_job_message(job_id: int, msg_index: int, request: Request):
     return {"ok": True, "resolution": resolution}
 
 
-def _read_only_orch_job(job_id):
-    return bool((jobs.get(job_id) or {}).get("orch_workflow_active"))
-
-
-def _orch_history_read_only():
-    return JSONResponse({"error": "Use the Job's main-channel conversation"}, status_code=409)
-
-
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: int, request: Request):
     """Delete or archive a job. ?permanent=true for real delete."""
-    if _read_only_orch_job(job_id):
-        return _orch_history_read_only()
     permanent = request.query_params.get("permanent", "").lower() == "true"
     if permanent:
         result = jobs.delete(job_id)

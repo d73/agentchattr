@@ -127,6 +127,19 @@ class JobStoreTests(unittest.TestCase):
         self.assertEqual(fetched["title"], "Persist me")
         self.assertEqual(next_job["id"], created["id"] + 1)
 
+    def test_add_message_preserves_job_scope_and_recipient_identity(self):
+        job = self.store.create("Task", "job", "general", "operator")
+        scope = {"uid": job["uid"], "channel": job["channel"]}
+        original = self.path.read_bytes()
+        for mismatch in (dict(scope, channel="other"), dict(scope, uid="different-job")):
+            self.assertIsNone(self.store.add_message(job["id"], "worker", "Reply", expected_scope=mismatch))
+        self.assertEqual(self.path.read_bytes(), original)
+        sent = self.store.add_message(job["id"], "worker", "Reply", expected_scope=scope,
+                                      recipient_identity="assigned-worker")
+        stored = JobStore(self.path).get_messages(job["id"])
+        self.assertEqual(sent["id"], 0)
+        self.assertEqual(stored[0]["recipient_identity"], "assigned-worker")
+
     def test_permanent_delete_does_not_reuse_highest_id_after_restart(self):
         created = self.store.create("Old", "job", "general", "ben")
         self.store.update_status(created["id"], "archived")

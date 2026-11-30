@@ -33,8 +33,6 @@ class MessageStore:
             "CREATE INDEX messages_by_id ON messages(msg_id);"
             "CREATE INDEX messages_by_uid ON messages(uid);"
             "CREATE INDEX messages_by_channel ON messages(channel, position);"
-            "CREATE INDEX messages_by_orch_workflow ON messages("
-            " json_extract(payload, '$.metadata.orch_workflow.job_uid'), channel, position);"
         )
         self._next_id: int = 0  # monotonically increasing, survives deletions
         self._todos: dict[int, str] = {}  # msg_id → "todo" | "done"
@@ -44,7 +42,6 @@ class MessageStore:
         self._log_repair_required = False
         self._log_callbacks: list = []
         self._callbacks: list = []  # called on each new message
-        self._committed_callbacks: list = []
         self._todo_callbacks: list = []  # called on todo changes
         self._delete_callbacks: list = []  # called on message deletion
         self.upload_dir = self._path.parent.parent / "uploads"  # Default fallback
@@ -92,10 +89,9 @@ class MessageStore:
         self._db.commit()
         self._next_id = max_id + 1
 
-    def on_message(self, callback, *, committed_only=False):
+    def on_message(self, callback):
         """Register a callback(msg) called whenever a message is added."""
-        callbacks = self._committed_callbacks if committed_only else self._callbacks
-        callbacks.append(callback)
+        self._callbacks.append(callback)
 
     def on_log_status(self, callback):
         self._log_callbacks.append(callback)
@@ -150,9 +146,6 @@ class MessageStore:
             if sender_base is not None:
                 msg["sender_base"] = sender_base
             if metadata:
-                workflow = metadata.get("orch_workflow")
-                if once and workflow and workflow.get("prompt_id") is None:
-                    metadata = {**metadata, "orch_workflow": {**workflow, "prompt_id": msg["id"]}}
                 msg["metadata"] = metadata
             position = self._insert_message(msg)
             self._next_id += 1
@@ -193,12 +186,6 @@ class MessageStore:
                     cb(msg)
                 except Exception:
                     pass
-            if not persistence_error:
-                for cb in self._committed_callbacks:
-                    try:
-                        cb(msg)
-                    except Exception:
-                        log.exception("Committed message callback failed")
 
         if persistence_error:
             return {**msg, "persistence_error": persistence_error}
@@ -282,15 +269,6 @@ class MessageStore:
                 (json.dumps(uid),),
             ).fetchone()
             return json.loads(row[0]) if row else None
-
-    def get_orch_workflow_messages(self, channel: str, job_uid: str) -> list[dict]:
-        with self._lock:
-            rows = self._db.execute(
-                "SELECT payload FROM messages WHERE channel = ? "
-                "AND json_extract(payload, '$.metadata.orch_workflow.job_uid') = ? ORDER BY position",
-                (json.dumps(channel), job_uid),
-            )
-            return [json.loads(payload) for (payload,) in rows]
 
     def get_message_context(self, message: dict, count: int = 15) -> list[dict]:
         with self._lock:
@@ -409,27 +387,6 @@ class MessageStore:
             self._save_message(position, msg)
             self._rewrite_jsonl()
             return msg
-
-    def project_orch_gate_decision(self, decision: dict) -> dict | None:
-        """Refresh the display from a fully committed Orch gate decision."""
-        binding = {key: decision[key] for key in ("job_uid", "gate", "revision")}
-        with self._lock:
-            position, card = self._message_row(decision["decision_id"])
-            if not card or card.get("type") != "decision":
-                return None
-            metadata = card.get("metadata") or {}
-            if metadata.get("orch_gate") != binding or metadata.get("choices") != decision["choices"]:
-                return None
-            if (metadata.get("resolved"), metadata.get("chosen")) == (True, decision["choice"]):
-                return None
-            updated = dict(card, metadata=dict(metadata, resolved=True, chosen=decision["choice"]))
-            try:
-                self._save_message(position, updated)
-                self._rewrite_jsonl()
-            except OSError:
-                self._save_message(position, card)
-                raise
-            return updated
 
     def _rewrite_jsonl(self):
         """Save the ID high-water mark before rewriting messages."""

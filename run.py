@@ -8,7 +8,6 @@ import sys
 import threading
 import time
 import logging
-from functools import partial
 from pathlib import Path
 
 # Ensure the project directory is on the import path
@@ -121,10 +120,7 @@ def main():
     mcp_bridge._ROLES_FILE = data_dir / "roles.json"
     mcp_bridge._load_roles()
 
-    from plugin_compat import prepare_plugin, reset_plugin_integration
-
     plugins = None
-    reset_plugin_integration(mcp_bridge)
     if config.get("plugins"):
         from copy import deepcopy
         from plugin_host import PluginHost, Services
@@ -139,9 +135,7 @@ def main():
             online_agents=mcp_bridge._get_online,
             get_message=lambda message_id: deepcopy(store.get_by_id(message_id)),
         )
-        prepare = partial(prepare_plugin, app=app, bridge=mcp_bridge, jobs=jobs, store=store,
-                          registry=registry, agents=app_agents, data_dir=data_dir)
-        plugins.load(config["plugins"], services, prepare=prepare, core_routes=app.router.routes,
+        plugins.load(config["plugins"], services, core_routes=app.router.routes,
                      core_tools=(tool.__name__ for tool in mcp_bridge._ALL_TOOLS))
         plugins.install_http(app)
         app.state.plugins = plugins

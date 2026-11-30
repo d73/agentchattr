@@ -39,7 +39,6 @@ let _pendingJobReflowTops = null;
 let _pendingJobReflowTimer = null;
 const _expandedGroups = new Set(['open']); // track which collapsible groups are open across re-renders
 const jobPresentations = new Map();
-let orchHistoryRequest = 0;
 const jobPipelineLabels = new Map([
     ['scoping', 'Scoping'],
     ['awaiting_approval', 'Awaiting approval'],
@@ -48,21 +47,10 @@ const jobPipelineLabels = new Map([
     ['done', 'Done'],
 ]);
 const selectedJobStatuses = new Set(jobPipelineLabels.keys());
-const jobPipelineStages = new Map([
-    ['orch.drafting', 'scoping'],
-    ['orch.awaiting_approval', 'awaiting_approval'],
-    ['orch.planning', 'active_coding'],
-    ['orch.ready', 'active_coding'],
-    ['orch.coding', 'active_coding'],
-    ['orch.in_review', 'in_review'],
-    ['orch.done', 'done'],
-    ['orch.cancelled', 'done'],
-]);
 const manualJobFilters = { open: 'scoping', done: 'active_coding', archived: 'done' };
 const manualJobStatuses = new Map(Object.entries(manualJobFilters).map(([status, filter]) => [filter, status]));
 const proposalWriterOptions = [
-    ['orch', 'Orch (Auto)'],
-    ['antigravity', 'Agy (Manual Default)'],
+    ['antigravity', 'Agy (Default)'],
     ['claude', 'Claude'],
     ['codex', 'Codex'],
 ];
@@ -76,13 +64,11 @@ function registerJobPresentation(id, stages) {
     renderJobsList();
     return (rows, status) => {
         if (status?.kind === 'workflow-coordinator' && status.pluginId === id) {
-            presentation.orchOnline = status.online === true;
-            const picker = document.querySelector('#convert-job-modal .convert-job-agent');
-            if (picker) updateOrchWriterAvailability(picker);
+            presentation.online = status.online === true;
         }
         const next = new Map(rows.filter(row => row.uid).map(row => {
             const assignments = row.assignments;
-            const current = presentation.orchOnline !== false && Array.isArray(assignments)
+            const current = presentation.online !== false && Array.isArray(assignments)
                 && assignments.every(assignment => typeof assignment?.name === 'string' && assignment.name.trim()
                     && typeof assignment.task === 'string' && jobAssignmentRoles.has(assignment.role)
                     && ['reserved', 'busy'].includes(assignment.state));
@@ -102,25 +88,16 @@ function registerJobPresentation(id, stages) {
 }
 
 function jobPresentation(job) {
-    const stage = job.lifecycle?.stage_id;
-    const pipeline = jobPipelineStages.get(stage);
     const flagged = job.lifecycle?.flags?.includes('attention') ?? false;
     for (const presentation of jobPresentations.values()) {
         const row = presentation.rows.get(job.uid);
         if (!row || !presentation.stages.has(row.stage)) continue;
-        const filter = pipeline ?? jobPipelineStages.get(row.stage) ?? row.stage;
+        const filter = row.stage;
         if (jobPipelineLabels.has(filter)) {
             return { filter, workflow: true, attention: Boolean(row.attention) || flagged, assignments: row.assignments };
         }
     }
-    if (jobPresentations.size && pipeline) {
-        return { filter: pipeline, workflow: true, attention: flagged };
-    }
     return { filter: manualJobFilters[job.status], workflow: false, attention: false };
-}
-
-function isOrchManagedJob(job) {
-    return job?.lifecycle?.managed_by === 'orch';
 }
 
 function jobAssignmentChips(job, presentation) {
@@ -132,7 +109,7 @@ function jobAssignmentChips(job, presentation) {
         return `<span class="job-assignment job-assignment-${kind}" title="${title}">${dot}${escape(label)}</span>`;
     };
     const waiting = () => chip('Waiting for worker', 'No worker assigned', 'waiting');
-    if (!presentation.workflow && !isOrchManagedJob(job)) {
+    if (!presentation.workflow) {
         const assignee = window.agentConfig?.[job.assignee]?.label || job.assignee;
         return assignee ? chip(`Assigned: ${assignee}`, `Manually assigned to ${assignee}`, 'manual') : waiting();
     }
@@ -153,45 +130,6 @@ function jobAssignmentChips(job, presentation) {
     if (extra.length) visible.push(chip(`+${extra.length}`, extra.map(describe).join('\n'), 'more'));
     return visible.join('');
 }
-
-function jobUsesOrchHistory(job) {
-    return isOrchManagedJob(job) && job.orch_workflow_active === true;
-}
-
-function activeJobUsesOrchHistory() {
-    return jobUsesOrchHistory(jobsData.find(job => job.id === activeJobId));
-}
-
-const jobHistoryJumpIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M9 6h9v9"/></svg>';
-const jobHistoryLabels = new Map([
-    ['intake', 'Intake'], ['revise', 'Revision request'], ['reply', 'Reply'],
-    ['brief', 'Brief'], ['spec', 'Spec'], ['mockup', 'Mockup'],
-    ['staffing', 'Staffing'], ['blocker', 'Blocker'], ['cancel', 'Cancellation'],
-    ['reopen', 'Reopen request'], ['closeout', 'Outcome'],
-    ['attach', 'Orch attached'], ['set_flags', 'Flags changed'], ['complete', 'Job completed'],
-    ['submit_brief', 'Brief submitted'], ['revise_brief', 'Brief revision requested'],
-    ['approve_brief', 'Brief approved'], ['plan_ready', 'Plan ready'], ['revise_plan', 'Plan revision requested'],
-    ['change_scope', 'Scope changed'], ['start', 'Work started'], ['return_to_backlog', 'Returned to planning'],
-    ['begin_review', 'Moved to review'], ['resume_coding', 'Returned to coding'],
-    ['assignment', 'Task assigned'], ['pr_ready', 'PR ready'], ['changes_requested', 'Changes requested'],
-    ['merge_verified', 'Merge verified'], ['result_rejected', 'Result rejected'],
-    ['deadline_missed', 'Blocked'], ['delivery_unconfirmed', 'Delivery unconfirmed'],
-    ['result_accepted_late', 'Recovered'], ['ack_accepted_late', 'Acknowledgment accepted late'],
-    ['operator_retry', 'Operator retried'], ['result_accepted', 'Result accepted'],
-    ['cleanup_required', 'Cleanup required'],
-]);
-const jobHistoryReasons = new Map([
-    ['approval_only_for_spec', 'Approval is only valid for spec review'],
-    ['invalid_result', 'Submitted result did not meet the task requirements'],
-    ['ack_deadline', 'Acknowledgment deadline passed'],
-    ['evidence_deadline', 'Evidence deadline passed'],
-]);
-const jobHistoryEventPattern = /^(?:orch:[0-9a-f]{32}|message:[0-9]{1,16}|(?:lifecycle|reopen):[a-zA-Z0-9_-]{1,128})$/;
-const jobHistoryDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-const jobHistoryExactDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeStyle: 'long' });
-const jobHistoryTime = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-const jobHistoryWarningIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 20h20L12 3zm0 6v5m0 3h.01"/></svg>';
-const jobHistoryDetailsIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4"/></svg>';
 
 // ---------------------------------------------------------------------------
 // Message Renderers
@@ -827,7 +765,7 @@ function renderJobsList() {
             const presentation = presentations.get(a.id);
             const { attention, workflow } = presentation;
             const assignmentChips = jobAssignmentChips(a, presentation);
-            const editableOrder = !group.readOnly && !isOrchManagedJob(a) && (!pipelineMode || !workflow);
+            const editableOrder = !group.readOnly && (!pipelineMode || !workflow);
             card.dataset.id = a.id;
             card.onclick = () => openJobConversation(a.id);
             card.tabIndex = 0;
@@ -1061,7 +999,7 @@ function renderJobsList() {
 // Job conversation view
 // ---------------------------------------------------------------------------
 
-async function openJobConversation(jobId, { focus = true } = {}) {
+async function openJobConversation(jobId) {
     if (activeJobId !== jobId) clearJobAttachments();
     const job = jobsData.find(a => a.id === jobId);
     if (!job) return;
@@ -1071,18 +1009,14 @@ async function openJobConversation(jobId, { focus = true } = {}) {
 
     const listView = document.getElementById('jobs-list-view');
     const convView = document.getElementById('jobs-conversation-view');
-    const readOnly = jobUsesOrchHistory(job);
-    convView.classList.toggle('orch-job-history-mode', readOnly);
-    document.getElementById('orch-job-history').hidden = !readOnly;
-    document.getElementById('job-history-badge').hidden = !readOnly;
-    document.getElementById('job-history-footer').hidden = !readOnly;
-
     // Prepare content while conv view is still hidden
     // Set header — click to edit title inline
     const titleEl = document.getElementById('jobs-conv-title');
-    titleEl.textContent = readOnly ? `Job #${job.id}` : job.title;
-    titleEl.onclick = readOnly ? null : () => startEditJobTitle(job, titleEl);
+    titleEl.textContent = job.title;
+    titleEl.onclick = () => startEditJobTitle(job, titleEl);
     updateJobToggles(job.status);
+    document.getElementById('job-reopen-form').hidden = true;
+    updateJobReopenAction(job);
 
     // Render unified brief card header
     let briefEl = convView.querySelector('.job-brief-card');
@@ -1091,14 +1025,6 @@ async function openJobConversation(jobId, { focus = true } = {}) {
     if (legacyBody) legacyBody.remove();
     let legacyPinned = convView.querySelector('.job-pinned-msg');
     if (legacyPinned) legacyPinned.remove();
-
-    if (readOnly) {
-        listView.classList.add('hidden');
-        convView.classList.remove('hidden');
-        if (focus) titleEl.focus();
-        await loadOrchJobHistory(job);
-        return;
-    }
 
     if (job.body) {
         briefEl = document.createElement('div');
@@ -1110,7 +1036,7 @@ async function openJobConversation(jobId, { focus = true } = {}) {
 
     // Load messages before showing the view
     const messages = await loadJobMessages(jobId);
-    if (activeJobId !== jobId || activeJobUsesOrchHistory()) return;
+    if (activeJobId !== jobId) return;
     const target = resolveJobDefaultRecipient(job, messages);
     if (target) jobReplyTargets[jobId] = target;
     updateJobReplyTargetUI();
@@ -1141,228 +1067,12 @@ async function openJobConversation(jobId, { focus = true } = {}) {
     } else {
         jobInput.placeholder = 'Message...';
         jobInput.classList.remove('job-starter-prefill');
-        if (focus) jobInput.focus();
+        jobInput.focus();
     }
 }
 
-async function jumpFromJobHistory(job, messageId, channel, feedback) {
-    feedback.textContent = 'Opening message…';
-    try {
-        await window.showOrchHistoryMessage(job.uid, messageId, channel);
-        feedback.textContent = '';
-    } catch (error) {
-        feedback.textContent = error.message;
-    }
-}
-
-function historyDate(value) {
-    if (typeof value !== 'number') return null;
-    const date = new Date(value * 1000);
-    return Number.isFinite(date.getTime()) ? date : null;
-}
-
-function historyLabel(kind) {
-    return jobHistoryLabels.get(kind) || (kind || 'History entry').replace(/[_-]+/g, ' ')
-        .replace(/^./, letter => letter.toUpperCase());
-}
-
-function historyDisplayDate(date) {
-    if (date.toDateString() === new Date().toDateString()) return `Today ${jobHistoryTime.format(date)}`;
-    return jobHistoryDate.format(date);
-}
-
-function addHistoryOutcome(summary, entry) {
-    const flags = rows => rows.map(historyLabel).join(', ');
-    let outcome = jobHistoryReasons.get(entry.reason_code);
-    if (Array.isArray(entry.flags_added) && Array.isArray(entry.flags_removed)) {
-        outcome = [entry.flags_added.length && `Added ${flags(entry.flags_added)}`,
-            entry.flags_removed.length && `Removed ${flags(entry.flags_removed)}`].filter(Boolean).join(' · ');
-    } else if (Array.isArray(entry.flags)) {
-        outcome = entry.flags.length ? flags(entry.flags) : 'No flags';
-    }
-    const resolution = historyDate(entry.resolved_at);
-    const line = document.createElement('div');
-    line.className = 'job-history-text';
-    if (outcome) line.textContent = outcome;
-    if (resolution) {
-        const resolved = document.createElement('span');
-        resolved.className = 'job-history-resolution';
-        resolved.textContent = `✓ Resolved ${jobHistoryTime.format(resolution)}`;
-        resolved.title = jobHistoryExactDate.format(resolution);
-        line.append(resolved);
-    }
-    if (typeof entry.repo === 'string' && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(entry.repo)) {
-        const [owner, repo] = entry.repo.split('/');
-        if ([owner, repo].every(part => part !== '.' && part !== '..')) {
-            const base = `https://github.com/${owner}/${repo}`;
-            for (const [label, path] of [
-                Number.isSafeInteger(entry.pr) && [`PR #${entry.pr}`, `pull/${entry.pr}`],
-                typeof entry.commit === 'string' && /^[a-f0-9]{40,64}$/.test(entry.commit)
-                    && [entry.commit.slice(0, 8), `commit/${entry.commit}`],
-            ].filter(Boolean)) {
-                const link = document.createElement('a');
-                link.href = `${base}/${path}`;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = label;
-                line.append(link);
-            }
-        }
-    }
-    if (line.textContent) summary.append(line);
-}
-
-function renderOrchJobHistory(job, history) {
-    const channel = history.channel || job.channel;
-    document.getElementById('job-history-title').textContent = job.title;
-    const overview = document.getElementById('job-history-channel');
-    overview.textContent = channel ? `#${channel}` : '';
-    const stage = document.getElementById('job-history-stage');
-    stage.dataset.stage = jobPresentation(job).filter || '';
-    stage.textContent = jobPipelineLabels.get(stage.dataset.stage) || '';
-    const feedback = document.getElementById('job-history-status');
-    const footer = document.getElementById('job-history-jump');
-    const target = history.current_action_message_id;
-    footer.hidden = !Number.isSafeInteger(target);
-    document.getElementById('job-history-footer').hidden = footer.hidden;
-    const label = `Reply or approve in #${channel}`;
-    footer.textContent = label;
-    footer.insertAdjacentHTML('beforeend', jobHistoryJumpIcon);
-    footer.title = label;
-    footer.onclick = () => jumpFromJobHistory(job, target, channel, feedback);
-
-    const timeline = document.getElementById('job-history-timeline');
-    const focusedMessage = timeline.contains(document.activeElement) ? document.activeElement.dataset.messageId : null;
-    const focusedEvent = timeline.contains(document.activeElement) ? document.activeElement.dataset.eventId : null;
-    const details = document.getElementById('job-history-details');
-    const detailCount = (history.entries || []).filter(entry => entry.detail).length;
-    function showDetails(open) {
-        details.setAttribute('aria-expanded', String(open));
-        details.title = `${open ? 'Hide' : 'Show'} details (${detailCount})`;
-        details.setAttribute('aria-label', details.title);
-        for (const row of timeline.querySelectorAll('[data-history-detail]')) row.hidden = !open;
-        for (const group of timeline.querySelectorAll('.job-history-group')) {
-            group.hidden = ![...group.querySelectorAll('.job-history-row')].some(row => !row.hidden);
-        }
-    }
-    details.hidden = !detailCount;
-    details.innerHTML = jobHistoryDetailsIcon;
-    details.onclick = () => showDetails(details.getAttribute('aria-expanded') !== 'true');
-    timeline.replaceChildren();
-    let activeRevision, groupRows;
-    for (const entry of history.entries || []) {
-        const revision = Number.isSafeInteger(entry.revision) ? entry.revision : null;
-        if (activeRevision !== revision) {
-            activeRevision = revision;
-            const group = document.createElement('li');
-            group.className = 'job-history-group';
-            if (revision !== null) {
-                const title = document.createElement('h4');
-                title.textContent = `Rev ${revision}`;
-                group.append(title);
-            }
-            groupRows = document.createElement('ol');
-            group.append(groupRows);
-            timeline.append(group);
-        }
-        const item = document.createElement('li');
-        item.className = 'job-history-row';
-        if (entry.detail) item.dataset.historyDetail = '';
-        if (typeof entry.event_id === 'string' && jobHistoryEventPattern.test(entry.event_id)) {
-            item.dataset.eventId = entry.event_id;
-            item.tabIndex = -1;
-        }
-        if (entry.problem) {
-            const icon = document.createElement('span');
-            icon.className = 'job-history-problem';
-            icon.title = entry.resolved_at ? 'Resolved problem' : 'Needs attention';
-            icon.innerHTML = jobHistoryWarningIcon;
-            item.append(icon);
-            item.classList.add(entry.resolved_at ? 'job-history-resolved' : 'job-history-needs-action');
-        }
-        const summary = document.createElement('div');
-        summary.className = 'job-history-milestone';
-        const heading = document.createElement('strong');
-        heading.textContent = [historyLabel(entry.kind), entry.choice].filter(Boolean).join(' · ');
-        summary.appendChild(heading);
-        const date = historyDate(entry.time);
-        const stamp = [date && historyDisplayDate(date), entry.actor].filter(Boolean).join(' · ');
-        if (stamp) {
-            const meta = document.createElement('div');
-            meta.className = 'job-history-meta';
-            meta.textContent = stamp;
-            if (date) meta.title = jobHistoryExactDate.format(date);
-            summary.appendChild(meta);
-        }
-        addHistoryOutcome(summary, entry);
-        item.appendChild(summary);
-        if (Number.isSafeInteger(entry.message_id)) {
-            const destination = entry.channel || channel;
-            const button = document.createElement('button');
-            button.className = 'side-panel-icon';
-            button.type = 'button';
-            button.title = `Jump to #${entry.message_id} in #${destination}`;
-            button.setAttribute('aria-label', button.title);
-            button.dataset.messageId = entry.message_id;
-            button.innerHTML = jobHistoryJumpIcon;
-            button.onclick = () => jumpFromJobHistory(job, entry.message_id, destination, feedback);
-            item.appendChild(button);
-        }
-        if (entry.message_id === history.current_action_message_id && entry.message_id != null) {
-            item.classList.add('job-history-needs-action');
-        }
-        groupRows.appendChild(item);
-    }
-    showDetails(details.getAttribute('aria-expanded') === 'true');
-    if (focusedMessage) {
-        [...timeline.querySelectorAll('[data-message-id]')]
-            .find(button => button.dataset.messageId === focusedMessage)?.focus({ preventScroll: true });
-    } else if (focusedEvent) {
-        [...timeline.querySelectorAll('[data-event-id]')]
-            .find(row => row.dataset.eventId === focusedEvent)?.focus({ preventScroll: true });
-    }
-}
-
-async function refreshOrchJobHistory(job) {
-    const request = ++orchHistoryRequest;
-    const feedback = document.getElementById('job-history-status');
-    try {
-        const response = await fetch(`/api/jobs/${encodeURIComponent(job.uid)}/orch-history`, {
-            headers: { 'X-Session-Token': window.SESSION_TOKEN },
-        });
-        await window.requireOk(response);
-        const history = await response.json();
-        if (activeJobId !== job.id || !activeJobUsesOrchHistory() || request !== orchHistoryRequest) return;
-        if (history.job_uid !== job.uid) throw new Error('Job history does not match this Job.');
-        renderOrchJobHistory(job, history);
-        feedback.textContent = history.entries?.length ? '' : 'No milestones recorded yet.';
-    } catch {
-        if (activeJobId === job.id && request === orchHistoryRequest) {
-            feedback.textContent = 'Job History is unavailable.';
-        }
-    }
-}
-
-async function loadOrchJobHistory(job) {
-    document.getElementById('job-history-details').setAttribute('aria-expanded', 'false');
-    renderOrchJobHistory(job, {});
-    const brief = document.getElementById('job-history-brief');
-    brief.innerHTML = job.body ? window.renderMarkdown(job.body) : '';
-    brief.hidden = !job.body;
-    document.getElementById('job-history-status').textContent = 'Loading history…';
-    const audit = document.getElementById('job-history-audit');
-    audit.hidden = true;
-    audit.open = false;
-    const messages = document.getElementById('job-history-audit-messages');
-    await Promise.all([
-        refreshOrchJobHistory(job),
-        loadJobMessages(job.id, messages, true).then(rows => {
-            if (activeJobId === job.id) audit.hidden = !rows.some(row => !row?.deleted);
-        }),
-    ]);
-}
-
-async function loadJobMessages(jobId, container = document.getElementById('jobs-conv-messages'), readOnly = false) {
+async function loadJobMessages(jobId) {
+    const container = document.getElementById('jobs-conv-messages');
     container.innerHTML = '';
 
     try {
@@ -1371,14 +1081,14 @@ async function loadJobMessages(jobId, container = document.getElementById('jobs-
         });
         if (!resp.ok) return [];
         const msgs = await resp.json();
-        if (activeJobId !== jobId || activeJobUsesOrchHistory() !== readOnly) return [];
+        if (activeJobId !== jobId) return [];
         const visibleMsgs = msgs.filter(msg => !msg?.deleted);
 
         if (visibleMsgs.length === 0) {
             // Only show empty state if there's no brief card either
             const convView = document.getElementById('jobs-conversation-view');
             const hasBrief = !!convView.querySelector('.job-brief-card');
-            if (!hasBrief && !readOnly) {
+            if (!hasBrief) {
                 container.innerHTML = '<div class="jobs-empty job-thread-empty">No messages yet. Start the conversation!</div>';
             }
             return msgs;
@@ -1386,10 +1096,10 @@ async function loadJobMessages(jobId, container = document.getElementById('jobs-
 
         // Render all messages in the scrollable area
         for (const msg of visibleMsgs) {
-            appendJobMessage(msg, container, readOnly);
+            appendJobMessage(msg, container);
         }
 
-        if (!readOnly) container.scrollTop = container.scrollHeight;
+        container.scrollTop = container.scrollHeight;
         return msgs;
     } catch (e) {
         if (activeJobId === jobId) container.innerHTML = '<div class="jobs-empty">Failed to load messages.</div>';
@@ -1501,7 +1211,7 @@ function cancelDeleteJobMessage(jobId, msgId, event) {
 // Append job message to conversation
 // ---------------------------------------------------------------------------
 
-function appendJobMessage(msg, container = document.getElementById('jobs-conv-messages'), readOnly = false) {
+function appendJobMessage(msg, container = document.getElementById('jobs-conv-messages')) {
     if (!container || msg?.deleted) return;
 
     const div = document.createElement('div');
@@ -1510,7 +1220,7 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
     const senderColor = window.getColor(msg);
     const msgId = Number(msg.id);
     const canDelete = Number.isFinite(msgId);
-    const deleteActionHtml = canDelete && !readOnly
+    const deleteActionHtml = canDelete
         ? `<div class="job-msg-actions"><button class="job-msg-del-btn" onclick="startDeleteJobMessage(${activeJobId}, ${msgId})">DEL</button></div>`
         : '';
 
@@ -1526,7 +1236,7 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
             <div class="job-msg-text">${window.renderMarkdown(msg.text)}</div>
             <div class="suggestion-actions">${resolved
                 ? `<span class="suggestion-resolved">${window.escapeHtml(resolved)}</span>`
-                : readOnly ? '' : `<button class="suggestion-accept" onclick="acceptSuggestion(${activeJobId}, ${msg.id})">Accept</button><button class="suggestion-dismiss" onclick="dismissSuggestion(${activeJobId}, ${msg.id})">Dismiss</button>`
+                : `<button class="suggestion-accept" onclick="acceptSuggestion(${activeJobId}, ${msg.id})">Accept</button><button class="suggestion-dismiss" onclick="dismissSuggestion(${activeJobId}, ${msg.id})">Dismiss</button>`
             }</div>
         `;
     } else {
@@ -1544,7 +1254,7 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
                 <span class="job-msg-time">${msg.time || ''}</span>
                 ${deleteActionHtml}
             </div>
-            ${msg.text ? `<div class="job-msg-text">${renderOrchEvent(msg.text) ?? window.renderMarkdown(msg.text)}</div>` : ''}
+            ${msg.text ? `<div class="job-msg-text">${window.renderMarkdown(msg.text)}</div>` : ''}
             ${attHtml}
         `;
     }
@@ -1552,60 +1262,12 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
     container.appendChild(div);
 }
 
-function renderOrchEvent(text) {
-    const prefix = 'orch-event ';
-    if (!text.startsWith(prefix)) return null;
-
-    const raw = text.slice(prefix.length);
-    let event;
-    try {
-        event = JSON.parse(raw);
-    } catch {
-        return null;
-    }
-    if (event?.v !== 1 || typeof event.kind !== 'string' || !event.kind.trim()) return null;
-
-    const escape = window.escapeHtml;
-    const revision = Number.isSafeInteger(event.revision) && event.revision > 0
-        ? ` · Rev ${event.revision}` : '';
-    const disclosure = `<details class="job-event">
-        <summary title="Toggle raw Orch event JSON">
-            <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 4-4 4 4 4m5-8 4 4-4 4m-1-10-3 12"/></svg>
-            <span>orch-event · ${escape(event.kind)}${revision}</span>
-        </summary>
-        <pre class="job-event-json">${escape(raw)}</pre>
-    </details>`;
-
-    const brief = event.brief;
-    if (event.kind !== 'brief' || typeof brief?.outcome !== 'string') return disclosure;
-
-    const strings = values => Array.isArray(values)
-        ? values.filter(value => typeof value === 'string' && value.trim()) : [];
-    const list = (label, values) => {
-        const items = strings(values);
-        return items.length
-            ? `<section><h4>${label}</h4><ul>${items.map(item => `<li>${escape(item)}</li>`).join('')}</ul></section>`
-            : '';
-    };
-    const gates = strings(brief.gates);
-    const repo = typeof brief.repo === 'string' && brief.repo.trim()
-        ? `<span class="job-event-tag">${escape(brief.repo)}</span>` : '';
-    return `${disclosure}
-        <article class="job-event-brief">
-            <header><h3>Brief${revision}</h3>${repo}</header>
-            <section><h4>What</h4><p>${escape(brief.outcome)}</p></section>
-            ${list('Done when', brief.checks)}
-            ${list('Limits', brief.constraints)}
-            ${gates.length ? `<section class="job-event-gates"><h4>Gates</h4>${gates.map(gate => `<span class="job-event-tag">${escape(gate[0].toUpperCase() + gate.slice(1))}</span>`).join('')}</section>` : ''}
-        </article>`;
-}
-
 // ---------------------------------------------------------------------------
 // Job attachments
 // ---------------------------------------------------------------------------
 
 async function sendJobMessage() {
-    if (!activeJobId || activeJobUsesOrchHistory()) return;
+    if (!activeJobId) return;
     const input = document.getElementById('jobs-conv-input-text');
     const text = input.value.trim();
     if (jobUploads > 0 || (!text && jobPendingAttachments.length === 0)) return;
@@ -1645,7 +1307,7 @@ async function sendJobMessage() {
 }
 
 async function uploadJobImage(file, jobId = activeJobId) {
-    if (!activeJobId || activeJobUsesOrchHistory()) return;
+    if (!activeJobId) return;
     if (jobId !== activeJobId) return `${file.name}: job changed. Please attach the file again.`;
     const status = document.getElementById('job-attachment-status');
     jobUploads++;
@@ -1703,7 +1365,7 @@ function startEditJobTitle(job, titleEl) {
     input.select();
 
     const commit = async () => {
-        if (activeJobId !== job.id || activeJobUsesOrchHistory()) return;
+        if (activeJobId !== job.id) return;
         const newTitle = input.value.trim();
         if (newTitle && newTitle !== job.title) {
             try {
@@ -1729,9 +1391,7 @@ function startEditJobTitle(job, titleEl) {
 async function toggleJobStatus(status) {
     if (!activeJobId) return;
     const job = jobsData.find(a => a.id === activeJobId);
-    if (!job || jobUsesOrchHistory(job)) return;
-    const oldStatus = job.status;
-    const statusLabels = { 'open': 'TO DO', 'done': 'ACTIVE', 'archived': 'CLOSED' };
+    if (!job) return;
 
     try {
         await fetch(`/api/jobs/${activeJobId}`, {
@@ -1745,6 +1405,7 @@ async function toggleJobStatus(status) {
             jobsBack();
         } else {
             updateJobToggles(status);
+            updateJobReopenAction(job);
         }
         renderJobsList();
     } catch (e) {
@@ -1756,6 +1417,60 @@ function updateJobToggles(activeStatus) {
     const toggles = document.querySelectorAll('#jobs-status-toggles .job-toggle');
     toggles.forEach(t => {
         t.classList.toggle('active', t.dataset.status === activeStatus);
+    });
+}
+
+function updateJobReopenAction(job) {
+    const eligible = job.lifecycle?.core_id === 'core.closed' && job.lifecycle.close_outcome === 'completed';
+    const lastRequest = job.reopen_requests?.at(-1);
+    const pending = eligible && lastRequest?.status === 'pending' && lastRequest.job_version === job.lifecycle.version;
+    const button = document.getElementById('job-reopen-button');
+    button.hidden = !eligible || pending;
+    document.getElementById('job-reopen-pending').hidden = !pending;
+    if (button.hidden) document.getElementById('job-reopen-form').hidden = true;
+}
+
+function setupJobReopen() {
+    const button = document.getElementById('job-reopen-button');
+    const form = document.getElementById('job-reopen-form');
+    const reason = form.querySelector('textarea');
+    const submit = form.querySelector('[type="submit"]');
+    const feedback = form.querySelector('[role="status"]');
+    button.addEventListener('click', () => {
+        form.reset();
+        feedback.textContent = '';
+        form.hidden = false;
+        reason.focus();
+    });
+    form.querySelector('[type="button"]').addEventListener('click', () => {
+        form.hidden = true;
+        button.focus();
+    });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const job = jobsData.find(row => row.id === activeJobId);
+        if (!job || submit.disabled || !reason.value.trim()) return;
+        submit.disabled = true;
+        feedback.textContent = 'Sending reopen request…';
+        try {
+            const result = await postJobAction(`/api/jobs/${job.id}/reopen-requests`, {
+                job_uid: job.uid, expected_version: job.lifecycle.version, reason: reason.value.trim(),
+            });
+            const current = jobsData.find(row => row.id === job.id);
+            if (current?.lifecycle?.version === result.job.lifecycle.version && !current.reopen_requests?.some(row => row.id === result.request.id)) {
+                current.reopen_requests = result.job.reopen_requests;
+                if (activeJobId === job.id) updateJobReopenAction(current);
+            }
+            if (activeJobId === job.id) {
+                form.hidden = true;
+                document.getElementById('jobs-conv-title').focus();
+            }
+            window.showToast?.('Reopen request posted in the Job’s channel.');
+        } catch (error) {
+            if (activeJobId === job.id) feedback.textContent = error.message;
+        } finally {
+            submit.disabled = false;
+        }
     });
 }
 
@@ -1835,14 +1550,7 @@ async function submitCreateJob(btn) {
 // ---------------------------------------------------------------------------
 
 function jobsBack() {
-    const lastId = activeJobId;
-    const restoreFocus = activeJobUsesOrchHistory();
-    showJobsListView(() => {
-        renderJobsList();
-        if (restoreFocus) {
-            document.querySelector(`#jobs-list .job-card[data-id="${lastId}"]`)?.focus();
-        }
-    });
+    showJobsListView(renderJobsList);
 }
 
 // ---------------------------------------------------------------------------
@@ -1858,14 +1566,10 @@ function handleJobEvent(action, data) {
         }
     } else if (action === 'update') {
         const idx = jobsData.findIndex(a => a.id === data.id);
-        const wasReadOnly = jobUsesOrchHistory(jobsData[idx]);
         if (idx >= 0) jobsData[idx] = data;
         if (activeJobId === data.id) {
-            if (wasReadOnly !== jobUsesOrchHistory(data)) {
-                void openJobConversation(data.id, { focus: false });
-            } else if (wasReadOnly) {
-                void refreshOrchJobHistory(data);
-            }
+            updateJobToggles(data.status);
+            updateJobReopenAction(data);
         }
         if (!Object.prototype.hasOwnProperty.call(jobUnread, data.id)) {
             jobUnread[data.id] = 0;
@@ -1906,15 +1610,9 @@ function handleJobEvent(action, data) {
 
         // If we're viewing this job, append the message. Otherwise count unread.
         if (isViewingThis) {
-            if (jobUsesOrchHistory(job)) {
-                const audit = document.getElementById('job-history-audit');
-                audit.hidden = false;
-                appendJobMessage(data.message, document.getElementById('job-history-audit-messages'), true);
-            } else {
-                appendJobMessage(data.message);
-                const container = document.getElementById('jobs-conv-messages');
-                if (container) container.scrollTop = container.scrollHeight;
-            }
+            appendJobMessage(data.message);
+            const container = document.getElementById('jobs-conv-messages');
+            if (container) container.scrollTop = container.scrollHeight;
             markJobRead(data.job_id);
         } else if (!isSelfMessage) {
             jobUnread[data.job_id] = (jobUnread[data.job_id] || 0) + 1;
@@ -1944,8 +1642,7 @@ function handleJobEvent(action, data) {
             activeJobId === data.job_id
         );
         if (isViewingThis) {
-            const id = jobUsesOrchHistory(job) ? 'job-history-audit-messages' : 'jobs-conv-messages';
-            const msgEl = document.getElementById(id).querySelector(`.job-msg[data-msg-id="${data.message_id}"]`);
+            const msgEl = document.getElementById('jobs-conv-messages').querySelector(`.job-msg[data-msg-id="${data.message_id}"]`);
             _animateRemoveJobMessage(msgEl);
             markJobRead(data.job_id);
         }
@@ -1984,16 +1681,6 @@ function handleJobEvent(action, data) {
 // ---------------------------------------------------------------------------
 // Convert-to-Job Lightbox
 // ---------------------------------------------------------------------------
-
-function updateOrchWriterAvailability(select) {
-    const online = [...jobPresentations.values()].some(presentation => presentation.orchOnline);
-    const auto = select.options[0];
-    auto.disabled = !online;
-    auto.title = online ? '' : 'Orch is offline';
-    select.title = auto.title;
-    if (!online && select.value === 'orch') select.value = 'antigravity';
-    return online;
-}
 
 function showConvertToJobModal(msgId) {
     const msgEl = document.querySelector(`.message[data-id="${msgId}"]`);
@@ -2036,7 +1723,7 @@ function showConvertToJobModal(msgId) {
         opt.textContent = label;
         selectEl.appendChild(opt);
     }
-    selectEl.value = updateOrchWriterAvailability(selectEl) ? 'orch' : 'antigravity';
+    selectEl.value = 'antigravity';
 
     // Wire buttons (clone to remove old listeners)
     const cancelBtn = modal.querySelector('.convert-job-cancel');
@@ -2064,14 +1751,10 @@ async function _doConvertToJob() {
 
     button.disabled = true;
     try {
-        if (writer === 'orch') {
-            await createOrchJob(sourceMsgId);
-        } else {
-            const result = await postJobAction('/api/jobs/proposal-requests', {
-                writer_base: writer, source_msg_id: sourceMsgId,
-            });
-            window.showToast?.(result.status === 'queued' ? 'Proposal request queued.' : 'Proposal requested.');
-        }
+        const result = await postJobAction('/api/jobs/proposal-requests', {
+            writer_base: writer, source_msg_id: sourceMsgId,
+        });
+        window.showToast?.(result.status === 'queued' ? 'Proposal request queued.' : 'Proposal requested.');
         closeConvertJobModal();
     } catch (e) {
         window.showActionError('Could not create Job. Please try again.', e);
@@ -2089,27 +1772,6 @@ async function postJobAction(path, body) {
     await window.requireOk(response);
     return response.json();
 }
-
-async function createOrchJob(sourceMsgId, cardMsgId) {
-    const body = { source_msg_id: sourceMsgId, proposal_writer: 'orch' };
-    if (cardMsgId !== undefined) body.card_msg_id = cardMsgId;
-    const { job } = await postJobAction('/api/jobs/orch-intake', body);
-    if (!jobsData.some(existing => existing.id === job.id)) jobsData.push(job);
-    window.showToast?.(`Job #${job.id} is linked to this conversation.`);
-    document.getElementById('input')?.focus();
-}
-
-window.createOrchJobFromCard = async function(button, sourceMsgId, cardMsgId) {
-    if (button.disabled) return;
-    button.disabled = true;
-    try {
-        await createOrchJob(sourceMsgId, cardMsgId);
-    } catch (e) {
-        window.showActionError('Could not create Job. Please try again.', e);
-    } finally {
-        button.disabled = false;
-    }
-};
 
 function closeConvertJobModal() {
     const modal = document.getElementById('convert-job-modal');
@@ -2668,16 +2330,6 @@ Hub.on('job', function (event) {
     handleJobEvent(event.action, event.data);
 });
 
-for (const type of ['message', 'message_update']) {
-    Hub.on(type, event => {
-        const job = jobsData.find(row => row.id === activeJobId);
-        if (!jobUsesOrchHistory(job)) return;
-        const metadata = (event.data || event.message)?.metadata || {};
-        const binding = metadata.orch_workflow || metadata.orch_gate || metadata.job_reopen;
-        if (binding?.job_uid === job.uid) void refreshOrchJobHistory(job);
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
@@ -2685,68 +2337,7 @@ for (const type of ['message', 'message_update']) {
 function _jobsInit() {
     setupJobsInput();
     setupJobMentions();
-    window.addEventListener('hashchange', openJobEventLink);
-    document.addEventListener('click', event => {
-        const href = event.target.closest('a')?.getAttribute('href');
-        if (href?.startsWith('#job/') && href === window.location.hash && event.button === 0
-                && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-            event.preventDefault();
-            void openJobEventLink();
-        }
-    });
-    void openJobEventLink();
-}
-
-async function openJobEventLink() {
-    const hash = window.location.hash;
-    const route = /^#job\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/event\/([^/]{1,160})$/.exec(hash);
-    if (!hash.startsWith('#job/')) return;
-    try {
-        if (!route) throw new Error('Event unavailable');
-        const [, uid, eventId] = route;
-        const options = { headers: { 'X-Session-Token': window.SESSION_TOKEN } };
-        const result = await fetch(`/api/jobs/${uid}/orch-events/${encodeURIComponent(eventId)}`, options);
-        if (!result.ok) throw new Error('Event unavailable');
-        const event = await result.json();
-        if (event.job_uid !== uid || hash !== window.location.hash) return;
-        let sourceUnavailable = false;
-        if (event.event_id === eventId && Number.isSafeInteger(event.message_id)) {
-            try {
-                await window.showOrchHistoryMessage(uid, event.message_id);
-                return;
-            } catch {
-                sourceUnavailable = true;
-            }
-        }
-        let job = jobsData.find(row => row.uid === uid);
-        if (!job) {
-            const response = await fetch('/api/jobs', options);
-            if (!response.ok) throw new Error('Event unavailable');
-            const jobs = await response.json();
-            job = jobs.find(row => row.uid === uid);
-            if (job && !jobsData.some(row => row.uid === uid)) jobsData.push(job);
-        }
-        if (hash !== window.location.hash) return;
-        if (!jobUsesOrchHistory(job)) throw new Error('Event unavailable');
-        window.setSidePanelOpen('jobs', true);
-        await openJobConversation(job.id, { focus: false });
-        if (hash !== window.location.hash || activeJobId !== job.id) return;
-        const timeline = document.getElementById('job-history-timeline');
-        const row = event.event_id === eventId && [...timeline.querySelectorAll('[data-event-id]')]
-            .find(element => element.dataset.eventId === eventId);
-        if (row) {
-            if (row.hidden) document.getElementById('job-history-details').click();
-            row.focus({ preventScroll: true });
-            row.scrollIntoView({ block: 'center' });
-            if (sourceUnavailable) {
-                document.getElementById('job-history-status').textContent = 'Source message unavailable. The event is shown in Job History.';
-            }
-        } else {
-            document.getElementById('job-history-status').textContent = 'Event unavailable.';
-        }
-    } catch {
-        if (hash === window.location.hash) window.showToast?.('Event unavailable.', 'error');
-    }
+    setupJobReopen();
 }
 
 // ---------------------------------------------------------------------------
@@ -2760,7 +2351,6 @@ window.toggleJobStatus = toggleJobStatus;
 window.openJobConversation = openJobConversation;
 window.openJobFromBreadcrumb = openJobFromBreadcrumb;
 window.sendJobMessage = sendJobMessage;
-window.activeJobUsesOrchHistory = activeJobUsesOrchHistory;
 window.cycleJobReplyTarget = cycleJobReplyTarget;
 window.startDeleteJobMessage = startDeleteJobMessage;
 window.confirmDeleteJobMessage = confirmDeleteJobMessage;

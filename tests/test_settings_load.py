@@ -295,6 +295,14 @@ class SettingsLoadTests(unittest.TestCase):
         app._load_settings()
         self.assertEqual(app.room_settings["agent_pill_order"], [right, left])
 
+    def test_load_keeps_agent_pill_order_after_removing_retired_virtual_pills(self):
+        left, right = "a" * 32, "b" * 32
+        saved = json.dumps({"agent_pill_order": [left, "legacy:helper", right]})
+        self.path.write_text(saved, "utf-8")
+        app._load_settings()
+        self.assertEqual(app.room_settings["agent_pill_order"], [left, right])
+        self.assertEqual(self.path.read_text("utf-8"), saved)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,28 +10,18 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Callable
 
-from job_lifecycle import ACTIVE, CLOSED, DRAFTING, LEGACY_STATUS, TODO, core_status
-from job_lifecycle import new_lifecycle, next_lifecycle, validate_lifecycle
-from job_lifecycle import AWAITING_APPROVAL, PLANNING, READY
+from job_lifecycle import ACTIVE, CLOSED, LEGACY_STATUS, TODO, core_status
+from job_lifecycle import new_lifecycle, next_lifecycle, read_lifecycle, validate_lifecycle
 from job_reopen import ReopenConflict, create_request, record_decision
 
 log = logging.getLogger(__name__)
 
-_ORCH_GATE_STAGE = {
-    "brief": AWAITING_APPROVAL, "spec": PLANNING, "mockup": PLANNING, "staffing": READY,
-}
-_ORCH_GATE_FIELDS = ("job_uid", "decision_id", "gate", "revision", "choices", "choice", "actor", "decided_at")
-
-
-def orch_coordinator(job):
-    """Read the persisted coordinator, including bindings made before this field existed."""
-    if job.get("orch_coordinator"):
-        return job["orch_coordinator"]
-    for event in reversed(job.get("lifecycle_events", [])):
-        if event["event"] == "attach":
-            return event["actor"]
-    gates = job.get("_orch_gates") or []
-    return gates[0]["coordinator"] if gates else None
+_PUBLIC_JOB_FIELDS = frozenset({
+    "id", "uid", "type", "title", "body", "status", "lifecycle", "channel",
+    "created_by", "assignee", "anchor_msg_id", "source_msg_id", "messages",
+    "created_at", "updated_at", "sort_order", "proposal_writer", "proposal_author",
+    "proposal_author_identity", "lifecycle_events", "imported_lifecycle_events", "reopen_requests",
+})
 
 
 class JobStore:
@@ -78,7 +68,7 @@ class JobStore:
                     job["lifecycle"] = new_lifecycle(core)
                     migrated = True
                     legacy_format = True
-                validate_lifecycle(job["lifecycle"])
+                job["lifecycle"] = read_lifecycle(job["lifecycle"])
                 canonical = job["lifecycle"]["core_id"]
                 if "status" in job:
                     if core_status(legacy) != canonical:
@@ -158,14 +148,7 @@ class JobStore:
 
     @staticmethod
     def _snapshot(job):
-        public = dict(job)
-        public.pop("_orch_gates", None)
-        public.pop("_orch_workflow_history", None)
-        public.pop("_orch_workflow_completed", None)
-        public.pop("_orch_history_events", None)
-        coordinator = orch_coordinator(job)
-        if coordinator is not None:
-            public["orch_coordinator"] = coordinator
+        public = {key: value for key, value in job.items() if key in _PUBLIC_JOB_FIELDS}
         public["lifecycle"] = deepcopy(job["lifecycle"])
         if "lifecycle_events" in job:
             public["lifecycle_events"] = deepcopy(job["lifecycle_events"])
@@ -230,221 +213,6 @@ class JobStore:
         self._fire("update", result)
         return result
 
-    def _managed_job_locked(self, uid):
-        return next((job for job in self._jobs
-                     if job.get("uid") == uid and job["lifecycle"]["managed_by"] == "orch"), None)
-
-    def orch_workflow_state(self, job_uid):
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            if job is None:
-                return None
-            return (self._snapshot(job), deepcopy(job.get("_orch_gates", [])),
-                    deepcopy(job.get("_orch_workflow_history", {})),
-                    set(job.get("_orch_workflow_completed", [])))
-
-    def complete_orch_workflow_prompt(self, job_uid, *, coordinator, prompt_id):
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            bound = orch_coordinator(job) if job is not None else None
-            if not bound or bound.casefold() != coordinator.casefold():
-                return None
-            previous = job.get("_orch_workflow_completed")
-            if prompt_id not in (previous or []):
-                job["_orch_workflow_completed"] = [*(previous or []), prompt_id]
-                try:
-                    self._save()
-                except OSError:
-                    if previous is None:
-                        del job["_orch_workflow_completed"]
-                    else:
-                        job["_orch_workflow_completed"] = previous
-                    raise
-            return {"job_uid": job_uid, "channel": job["channel"], "prompt_id": prompt_id, "completed": True}
-
-    def orch_history_events(self, job_uid):
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            return deepcopy(job.get("_orch_history_events", {})) if job is not None else {}
-
-    def record_orch_history_event(self, job_uid, *, coordinator, event):
-        changed = None
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            bound = orch_coordinator(job) if job is not None else None
-            if not bound or bound.casefold() != coordinator.casefold():
-                return None
-            events = job.get("_orch_history_events", {})
-            event_id = event["event_id"]
-            if event_id in events:
-                if events[event_id] != event:
-                    raise ValueError("Orch history operation already has different data")
-            else:
-                job["_orch_history_events"] = {**events, event_id: deepcopy(event)}
-                try:
-                    self._save()
-                except OSError:
-                    if events:
-                        job["_orch_history_events"] = events
-                    else:
-                        del job["_orch_history_events"]
-                    raise
-                changed = self._snapshot(job)
-            result = {"job_uid": job_uid, "channel": job["channel"], "event_id": event_id}
-        if changed is not None:
-            self._fire("update", changed)
-        return result
-
-    def activate_orch_workflow(self, job_uid, *, coordinator):
-        if not isinstance(coordinator, str) or not coordinator.strip():
-            return None
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            bound = orch_coordinator(job) if job is not None else None
-            if job is None or (bound and bound.casefold() != coordinator.casefold()):
-                return None
-            changed = not job.get("orch_workflow_active")
-            if changed:
-                previous = dict(job)
-                job["orch_workflow_active"] = True
-                if not bound:
-                    job["orch_coordinator"] = coordinator
-                try:
-                    self._save()
-                except OSError:
-                    job.clear()
-                    job.update(previous)
-                    raise
-            snapshot = self._snapshot(job)
-        if changed:
-            self._fire("update", snapshot)
-        return {"job_uid": job_uid, "channel": snapshot["channel"], "workflow_active": True}
-
-    def remember_orch_workflow_message(self, job_uid, message):
-        """Retain a history snapshot even if the original chat message is removed."""
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            previous = job.get("_orch_workflow_history") if job else None
-            key = str(message["id"])
-            if (job is None or job["channel"] != message["channel"]
-                    or key in (previous or {})):
-                return
-            job["_orch_workflow_history"] = {**(previous or {}), key: deepcopy(message)}
-            try:
-                self._save()
-            except OSError:
-                if previous is None:
-                    del job["_orch_workflow_history"]
-                else:
-                    job["_orch_workflow_history"] = previous
-                raise
-
-    @staticmethod
-    def _stage_version(job):
-        for event in reversed(job.get("lifecycle_events", [])):
-            before, after = event["before"], event["after"]
-            if before["stage_id"] != after["stage_id"]:
-                return after["version"]
-        return 0
-
-    @staticmethod
-    def _current_gate(records, gate):
-        if records:
-            revision = records[-1]["revision"]
-            return next((record for record in reversed(records)
-                         if record["gate"] == gate and record["revision"] == revision), None)
-        return None
-
-    @staticmethod
-    def _gate_result(record):
-        return {key: deepcopy(record[key]) for key in _ORCH_GATE_FIELDS} | {"actor_source": record.get("actor_source")}
-
-    def _write_gates_locked(self, job, records):
-        previous = job.get("_orch_gates")
-        job["_orch_gates"] = records
-        try:
-            self._save()
-        except OSError:
-            if previous is None:
-                job.pop("_orch_gates")
-            else:
-                job["_orch_gates"] = previous
-            raise
-
-    def publish_orch_gate(self, job_uid, *, coordinator, gate, revision, choices, text,
-                          operation_id, add_card):
-        """Publish the current card for a trusted coordinator, with retry by operation ID."""
-        if (not all(isinstance(value, str) and value.strip()
-                    for value in (job_uid, coordinator, gate, text, operation_id))
-                or gate not in _ORCH_GATE_STAGE or type(revision) is not int or revision < 1
-                or not isinstance(choices, list) or len(choices) < 2
-                or not all(isinstance(choice, str) and choice.strip() for choice in choices)
-                or len(set(choices)) != len(choices)
-                or (gate == "staffing" and set(choices) != {"Start", "Wait"})):
-            raise ValueError("invalid Orch gate publication")
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            if job is None:
-                return None
-            records = job.get("_orch_gates", [])
-            bound = orch_coordinator(job)
-            if (bound and bound.casefold() != coordinator.casefold()
-                    or records and (records[-1]["coordinator"] != coordinator or records[-1]["revision"] > revision)):
-                return None
-            current = self._current_gate(records, gate)
-            stage_version = self._stage_version(job)
-            existing = next((record for record in records if record["operation_id"] == operation_id), None)
-            if existing is not None:
-                if (existing is not current or existing["revision"] != revision
-                        or existing["choices"] != choices or existing["text"] != text
-                        or (existing["choice"] is None and existing["stage_version"] != stage_version)):
-                    return None
-                return self._gate_result(existing)
-            if job["lifecycle"]["stage_id"] != _ORCH_GATE_STAGE[gate]:
-                return None
-            if (current is not None and current["revision"] == revision
-                    and not (gate == "staffing" and current["choice"] == "Wait")):
-                return None
-            binding = {"job_uid": job_uid, "gate": gate, "revision": revision}
-            decision_id = add_card(job["channel"], binding, job.get("source_msg_id"))
-            record = dict(binding, decision_id=decision_id, choices=list(choices), choice=None,
-                          actor=None, decided_at=None, coordinator=coordinator, operation_id=operation_id,
-                          text=text, stage_version=stage_version)
-            self._write_gates_locked(job, [*records, record])
-            return self._gate_result(record)
-
-    def read_orch_gate(self, job_uid, *, coordinator, decision_id):
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            records = job.get("_orch_gates", []) if job else []
-            record = next((record for record in records if record["decision_id"] == decision_id), None)
-            if (record is None or record["coordinator"] != coordinator
-                    or record is not self._current_gate(records, record["gate"])
-                    or (record["choice"] is None and record["stage_version"] != self._stage_version(job))):
-                return None
-            return self._gate_result(record)
-
-    def resolve_orch_gate(self, job_uid, *, decision_id, gate, revision, choice, actor):
-        with self._lock:
-            job = self._managed_job_locked(job_uid)
-            records = job.get("_orch_gates", []) if job else []
-            current = self._current_gate(records, gate)
-            if (current is None or current["decision_id"] != decision_id or current["revision"] != revision
-                    or choice not in current["choices"]):
-                return None
-            if current["choice"] is not None:
-                return self._gate_result(current) if (current["choice"], current["actor"]) == (choice, actor) else None
-            if (job["lifecycle"]["stage_id"] != _ORCH_GATE_STAGE[gate]
-                    or current["stage_version"] != self._stage_version(job)):
-                return None
-            committed = dict(current, choice=choice, actor=actor,
-                             actor_source="local-browser", decided_at=time.time())
-            self._write_gates_locked(job, [committed if record is current else record for record in records])
-            result = self._gate_result(committed)
-            job_id = job["id"]
-        self._fire("decision", {"job_id": job_id})
-        return result
-
     def rename_channel(self, old_name: str, new_name: str):
         with self._lock:
             changed = [job for job in self._jobs if job.get("channel") == old_name]
@@ -469,7 +237,6 @@ class JobStore:
                updated_at: float | None = None, *,
                from_proposal: bool = False,
                source_msg_id: int | None = None,
-               managed_by: str = "manual",
                proposal_writer: str | None = None,
                proposal_author: str | None = None,
                proposal_author_identity: str | None = None,
@@ -481,15 +248,12 @@ class JobStore:
             raise ValueError(f"unknown Job status: {status!r}")
         if source_msg_id is not None and (type(source_msg_id) is not int or source_msg_id < 0):
             raise ValueError("invalid Job source message")
-        if managed_by == "orch" and (source_msg_id is None or core != TODO or job_type != "job"):
-            raise ValueError("Orch intake requires a source message and a new To Do Job")
-        lifecycle = new_lifecycle(core, stage=DRAFTING if from_proposal or managed_by == "orch" else None,
-                                  managed_by=managed_by)
+        lifecycle = new_lifecycle(core)
         if archived_lifecycle is not None:
-            validate_lifecycle(archived_lifecycle)
+            archived_lifecycle = read_lifecycle(archived_lifecycle)
             if status is not None and archived_lifecycle["core_id"] != core:
                 raise ValueError("conflicting archived Job status and lifecycle")
-            lifecycle = dict(archived_lifecycle, managed_by="manual", flags=[], version=0)
+            lifecycle = dict(archived_lifecycle, flags=[], version=0)
         if archived_lifecycle_events is not None and (
             not isinstance(archived_lifecycle_events, list)
             or not all(isinstance(record, dict) for record in archived_lifecycle_events)
@@ -582,21 +346,14 @@ class JobStore:
                     or (reason is not None and not isinstance(reason, str))
                     or type(approved_reopen) is not bool):
             raise ValueError("invalid Job transition request")
+        if actor_kind != "human":
+            return None
         reason = reason.strip() if reason else None
         with self._lock:
             job = next((item for item in self._jobs if item["id"] == job_id), None)
             if job is None or job.get("uid") != expected_uid:
                 return None
-            managed = job["lifecycle"]["managed_by"] == "orch"
-            if actor_kind == "orch":
-                assigned = orch_coordinator(job) if managed else job.get("assignee")
-                if ((assigned and assigned.casefold() != actor.casefold())
-                        or (not managed and not assigned)):
-                    return None
-            if expected_scope and any(
-                job.get(key) != value for key, value in expected_scope.items()
-                if not (actor_kind == "orch" and managed and key == "assignee")
-            ):
+            if expected_scope and any(job.get(key) != value for key, value in expected_scope.items()):
                 return None
             seen = next((record for record in job.get("lifecycle_events", [])
                          if record["operation_id"] == operation_id), None)
@@ -607,7 +364,7 @@ class JobStore:
                 ) or (event == "set_flags" and seen["after"]["flags"] != flags):
                     raise ValueError("Job operation ID was already used")
                 result = self._snapshot(job)
-                result["lifecycle"] = deepcopy(seen["after"])
+                result["lifecycle"] = read_lifecycle(deepcopy(seen["after"]))
                 result["status"] = LEGACY_STATUS[seen["after"]["core_id"]]
                 return result
             if job["lifecycle"]["version"] != expected_version:
@@ -640,8 +397,6 @@ class JobStore:
             if source:
                 record["source"] = source
             job["reopen_requests"] = reopen_requests
-        if actor_kind == "orch" and updated["managed_by"] == "orch" and not job.get("orch_coordinator"):
-            job["orch_coordinator"] = actor
         job.update(status=status, lifecycle=deepcopy(updated), updated_at=now,
                    lifecycle_events=[*job.get("lifecycle_events", []), record])
         try:
@@ -709,9 +464,6 @@ class JobStore:
                                             reason=updated["reason"], approved_reopen=True)
                 if next_state is None:
                     raise ReopenConflict("Job can no longer be reopened")
-                if next_state["managed_by"] == "orch":
-                    # Orch clears this gate after persisting the fresh corrective task.
-                    next_state["flags"] = ["paused"]
                 kind = "human" if role == "owner" else "agent"
                 snapshot = self._commit_lifecycle_locked(
                     job, next_state, "reopen", actor, kind, request_id, updated["reason"],
@@ -774,25 +526,14 @@ class JobStore:
                     sender_identity: str | None = None,
                     recipient_identity: str | None = None,
                     expected_scope: dict | None = None, *,
-                    coordinator: str | None = None,
-                    archived_resolution: str | None = None) -> dict | None:
+                    archived_resolution: str | None = None,
+                    archived_metadata: dict | None = None) -> dict | None:
         """Add a message to a job's conversation. Returns the message."""
         with self._lock:
             for a in self._jobs:
                 if a["id"] == job_id:
                     if expected_scope and any(a.get(key) != value for key, value in expected_scope.items()):
                         return None
-                    state = a["lifecycle"]
-                    if expected_scope and state["managed_by"] == "orch" and coordinator is None:
-                        return None
-                    old_coordinator = a.get("orch_coordinator")
-                    if coordinator is not None:
-                        bound = orch_coordinator(a)
-                        if (state["managed_by"] != "orch" or state["core_id"] not in (TODO, ACTIVE)
-                                or (bound and bound.casefold() != coordinator.casefold())):
-                            return None
-                        if not old_coordinator:
-                            a["orch_coordinator"] = coordinator
                     msg_id = len(a["messages"])
                     ts = timestamp if timestamp is not None else time.time()
                     msg = {
@@ -808,6 +549,8 @@ class JobStore:
                         msg["type"] = msg_type
                     if msg_type == "suggestion" and archived_resolution in ("accepted", "dismissed"):
                         msg["resolved"] = archived_resolution
+                    if isinstance(archived_metadata, dict):
+                        msg["metadata"] = deepcopy(archived_metadata)
                     if sender_identity:
                         msg["sender_identity"] = sender_identity
                     if recipient_identity:
@@ -820,8 +563,6 @@ class JobStore:
                     except OSError:
                         a["messages"].pop()
                         a["updated_at"] = old_updated_at
-                        if coordinator is not None and not old_coordinator:
-                            a.pop("orch_coordinator", None)
                         raise
                     result_msg = dict(msg)
                     result_msg["job_id"] = job_id

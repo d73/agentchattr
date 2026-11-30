@@ -281,18 +281,10 @@ def _do_import(zip_bytes, store, jobs_store, rules_store,
                     # Numeric IDs are local to the archive and require a Job to map them to.
                     metadata = {key: value for key, value in metadata.items() if key != "job_id"}
             source_uid = None
-            if isinstance(metadata, dict):
-                # Archive message IDs are local to the exporting server. A
-                # restored message cannot authorize an active workflow reply.
-                metadata = {key: value for key, value in metadata.items() if key != "orch_workflow"}
-                if msg.get("type") == "job_proposal":
-                    metadata.pop("source_msg_id", None)
-                    source_uid = metadata.get("source_msg_uid")
-                elif msg.get("type") == "decision" and isinstance(metadata.get("orch_intake"), dict):
-                    binding = dict(metadata["orch_intake"])
-                    binding.pop("source_msg_id", None)
-                    metadata = {**metadata, "orch_intake": binding}
-                    source_uid = binding.get("source_msg_uid")
+            if msg.get("type") == "job_proposal" and isinstance(metadata, dict):
+                # An archived source ID is valid only after resolving its UID.
+                metadata.pop("source_msg_id", None)
+                source_uid = metadata.get("source_msg_uid")
             new_msg = store.add(
                 sender=msg.get("sender", "unknown"),
                 text=msg.get("text", ""),
@@ -335,9 +327,7 @@ def _do_import(zip_bytes, store, jobs_store, rules_store,
                         position, msg = store._message_row(local_id)
                         _, source = store._message_row(source_id)
                         if msg and source and msg["channel"] == source["channel"]:
-                            metadata = msg["metadata"]
-                            target = metadata.get("orch_intake", metadata)
-                            target["source_msg_id"] = source_id
+                            msg["metadata"]["source_msg_id"] = source_id
                             store._save_message(position, msg)
             # Single rewrite covers both bulk messages and reply patches
             store.flush_bulk()
@@ -415,7 +405,10 @@ def _do_import(zip_bytes, store, jobs_store, rules_store,
                     uid=jm_uid,
                     timestamp=jm.get("timestamp"),
                     time_str=_archive_time(jm),
+                    sender_identity=jm.get("sender_identity"),
+                    recipient_identity=jm.get("recipient_identity"),
                     archived_resolution=jm.get("resolved"),
+                    archived_metadata=jm.get("metadata"),
                 )
                 job_report["messages_created"] += 1
             # Restore original updated_at (add_message bumps it to now)
@@ -445,7 +438,7 @@ def _do_import(zip_bytes, store, jobs_store, rules_store,
                         if type(old_jid) is int and old_jid in _job_id_remap:
                             meta["job_id"] = _job_id_remap[old_jid]
                             store._save_message(position, msg)
-                    elif msg.get("type") == "job_proposal" or isinstance(meta.get("orch_intake"), dict):
+                    elif msg.get("type") == "job_proposal":
                         job_uid = meta.get("job_uid")
                         mapped = existing_job_ids.get(job_uid) if isinstance(job_uid, str) else None
                         current_job = jobs_store.get(mapped) if mapped is not None else None

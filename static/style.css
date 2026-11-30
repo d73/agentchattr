@@ -4936,7 +4936,7 @@ a.file-attachment:hover { border-color: var(--accent); }
     :root:not([data-attention="flash"]) :is(.status-pill, .job-card).needs-input { animation: none; box-shadow: 0 0 8px 2px var(--agent-color, #fbbf24); }
 }
 
-/* Highlight fills the entire waiting pill, including the Orch status pill. */
+/* Highlight fills the entire waiting pill. */
 :root[data-attention="full-highlight"] .status-pill.needs-input {
     animation: none;
     background-color: #fbbf24;
