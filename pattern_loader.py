@@ -26,6 +26,44 @@ LOG = logging.getLogger(__name__)
 KNOWN_AGENTS = frozenset(('codex', 'claude', 'antigravity', 'gemini', 'kimi', 'qwen',
                           'kilo', 'codebuddy', 'copilot', 'minimax'))
 
+# These match the original screen row, including terminal UI decoration.
+NAMED_MATCHERS = {
+    'shared working - timed interrupt hint': screen_state._BUSY_LINE.pattern,
+    'shared idle - completed turn duration': screen_state._DONE_LINE.pattern,
+    'shared prompt - submit or select with cancel': screen_state._SUBMIT_LINE.pattern,
+    'shared approval - allow for this session': screen_state._ALLOW_SESSION_LINE.pattern,
+    'shared approval - do not ask again': screen_state._DONT_ASK_LINE.pattern,
+    'antigravity working - spinner and status label': (
+        r'^[\s│|]*[⣾⣽⣻⢿⡿⣟⣯⣷]\s+[A-Za-z][^\n]{2,60}$'
+    ),
+    'codex working - timed interrupt hint with optional footer': (
+        r'^[^\w(:]*[^\W\d_][\w …\.\-]{0,40}?\s*'
+        r'\((?=[^)\n]*(?:esc|ctrl\+c) to (?:interrupt|cancel))(?=[^)\n]*\d+\s*[smh]\b)'
+        r'[^)\n]*[·•,][^)\n]*\)(?:\s*[·•|].*)?\s*$'
+    ),
+    'codex approval - allow once': (
+        r'^[\s│|╭╰─❯>›•●]*1\.\s+yes,?\s+just\s+this\s+once(?:\s*\([^)]*\))?[\s│|╮╯─]*$'
+    ),
+    'codex approval - allow for this session': (
+        r'^[\s│|╭╰─❯>›•●]*[12]\.\s+yes,?\s+and\s+allow\s+(?:these\s+permissions|this\s+host)'
+        r'\s+for\s+this\s+(?:session|conversation)(?:\s*\([^)]*\))?[\s│|╮╯─]*$'
+    ),
+    'claude working - untimed interrupt hint': (
+        r'^[^\w(:]*[^\W\d_][\w …\.\-]{0,40}?\s*\((?:esc|ctrl\+c) to interrupt\)\s*$'
+    ),
+    'claude approval - reject and give feedback': (
+        r'^[\s│|╭╰─❯>›•●]*\d\.\s+no,?\s+and\s+tell\s+claude\s+what\s+to\s+do\s+differently'
+        r'(?:\s*\([^)\n]*\))?[\s│|╮╯─]*$'
+    ),
+    'claude approval - choose plan permissions': (
+        r'^[\s│|╭╰─❯>›•●]*[12]\.\s+yes,?\s+(?:and|clear context and)\s+'
+        r'(?:auto-accept|manually approve|bypass permissions)\b[^\n]{0,60}$'
+    ),
+    'claude prompt - select or submit with navigation': (
+        r'^[\s│|]*enter to (?:select|submit)\s*[·•|,][^\n]*esc to cancel[\s│|]*$'
+    ),
+}
+
 
 def is_profile_name(name: object) -> bool:
     """Check an exact profile name constrained to a single path component."""
@@ -50,8 +88,14 @@ def normalize_row(row):
 
 
 def compile_rule(expression):
-    """Compile readable row rules; explicit re: rules operate on the original row."""
+    """Compile row rules; named and explicit regex rules operate on the original row."""
     expression = expression.strip()
+    if expression.lower().startswith('match:'):
+        name = expression[6:].strip()
+        source = NAMED_MATCHERS.get(name.lower())
+        if source is None:
+            raise ValueError(f'unknown screen matcher {name!r}')
+        return regex.compile(source, regex.IGNORECASE), True
     if expression.lower().startswith('re:'):
         source = expression[3:].strip()
         if not source:

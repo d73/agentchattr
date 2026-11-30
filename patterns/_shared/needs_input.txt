@@ -5,12 +5,15 @@ ends: [y/n]?
 ends: (y/n)?
 starts: Enter to confirm
 starts: Press enter to confirm
-re: ^[\s│|]*(?:press )?enter to (?:submit|select)\s*[|·•,]\s*esc to cancel[\s│|]*$
+# A form footer with an Escape hint, for example: Enter to submit · Esc to cancel
+match: shared prompt - submit or select with cancel
 1. Yes, proceed
 1. Yes proceed
 1. Allow
 1. Allow for this session
 2. Allow
 2. Allow for this session
-re: ^[\s│|╭╰─❯>›•●]*(?:[12]\.\s+(?:yes,?\s+)?allow\b[^\n]{0,60}?\bfor\s+this\s+session(?:\s*\([^)\n]{1,20}\))?|1\.\s+allow\b(?:\s+once)?\s+2\.\s+(?:yes,?\s+)?allow\b[^\n]{0,60}?\bfor\s+this\s+session(?:\s+3\.\s+(?:deny|no|don['’]t allow)\b[^\n]{0,30}?)?)[\s│|╮╯─]*$
-re: ^[\s│|╭╰─❯>›•●]*2\.\s+yes,?\s+and\s+don['’]t\s+ask\s+again(?:\s+for\s+commands\s+that\s+start\s+with\s+`[^`\n]+`)?(?:\s*\([a-z]\))?[\s│|╮╯─]*$
+# A session approval, for example: 2. Yes, allow edits for this session (shift+tab)
+match: shared approval - allow for this session
+# An approval that remembers the choice, for example: 2. Yes, and don't ask again (p)
+match: shared approval - do not ask again
