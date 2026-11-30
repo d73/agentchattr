@@ -184,6 +184,11 @@ function renderRulesPanel() {
     const normalize = (s) => s === 'proposed' ? 'draft' : (s === 'approved' ? 'active' : (s || 'draft'));
     // Filter out pending rules — they only exist as proposal cards in the timeline
     const panelRules = rules.filter(r => r.status !== 'pending');
+    // The MCP rules list numbers active rules in store order, before role grouping.
+    const activeNumbers = new Map();
+    for (const rule of panelRules) {
+        if (rule.status === 'active') activeNumbers.set(rule.id, activeNumbers.size + 1);
+    }
     const activeCount = panelRules.filter(r => normalize(r.status) === 'active').length;
 
     // Update header counter
@@ -309,16 +314,20 @@ function renderRulesPanel() {
             });
 
             const displayStatus = normalize(d.status);
-            const rulePrefix = d.id != null
-                ? `<span class="rule-id-prefix">${window.escapeHtml(String(d.id))}: </span>`
-                : '';
-
             card.innerHTML = `
                 <div class="rule-card-header">
                     <span class="rule-status-dot ${displayStatus}"></span>
-                    <div class="rule-text">${rulePrefix}${window.escapeHtml(d.text || d.decision || '')}</div>
+                    <div class="rule-text">${window.escapeHtml(d.text || d.decision || '')}</div>
                 </div>
             `;
+            const activeNumber = activeNumbers.get(d.id);
+            if (activeNumber !== undefined) {
+                const prefix = document.createElement('span');
+                prefix.className = 'rule-id-prefix';
+                prefix.title = `Rule ID #${d.id}`;
+                prefix.textContent = `${activeNumber}. `;
+                card.querySelector('.rule-text').prepend(prefix);
+            }
             if (d.roles?.length && (group.key !== 'active' || d.roles.length > 1)) {
                 const chips = document.createElement('div');
                 chips.className = 'rule-card-roles';
