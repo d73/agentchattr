@@ -1,4 +1,4 @@
-// Run with: node --test tests/browser/mention_alerts.cjs (no browser dependencies).
+// Run with: node --test tests/browser/mention_alerts.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -6,213 +6,104 @@ const vm = require('node:vm');
 const path = require('node:path');
 const root = path.join(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, 'static/mention-alerts.js'), 'utf8');
+const chat = fs.readFileSync(path.join(root, 'static/chat.js'), 'utf8');
+const matcherStart = chat.indexOf('function mentionsUser(text) {');
+const matcher = chat.slice(matcherStart, chat.indexOf('\nfunction ', matcherStart + 1));
 
-function setup(mode = 'browser', permission = 'granted', supported = true) {
-    const events = {}, controls = {}, alerts = [], sounds = [], channels = [], storage = { 'agentchattr-mention-alerts': mode };
-    let requests = 0;
-    for (const id of ['setting-mention-alerts', 'mention-alerts-status']) {
-        controls[id] = { addEventListener(type, fn) { this[type] = fn; } };
-    }
-    controls['mention-alerts-field'] = { dataset: { help: 'Mention alert help' } };
-    function Notification(title, options) {
-        this.title = title; this.options = options;
-        this.close = () => { this.closed = true; };
-        alerts.push(this);
-    }
-    Notification.permission = permission;
-    Notification.requestPermission = async () => { requests++; Notification.permission = 'granted'; };
-    const document = { hidden: true, title: 'Team chat', hasFocus: () => false,
-        getElementById: id => controls[id] || null,
-        addEventListener: (type, fn) => { events[type] = fn; } };
-    const window = { addEventListener: (type, fn) => { events[type] = fn; },
-        focus: () => { window.focused = true; }, switchChannel: ch => channels.push(ch),
-        playNotificationSound: sender => sounds.push(sender) };
-    if (supported) window.Notification = Notification;
-    const context = vm.createContext({ window, document, Notification,
-        localStorage: { getItem: k => storage[k], setItem: (k, v) => { storage[k] = v; } } });
-    vm.runInContext(source, context);
+function setup(saved, username = 'Derek') {
+    const writes = [];
+    const bubbles = [];
+    const events = {};
+    const choices = ['off', 'highlight'].map(value => ({
+        value, checked: false, addEventListener(type, fn) { this[type] = fn; },
+    }));
+    const window = { username };
+    const document = {
+        documentElement: { dataset: {} },
+        addEventListener: (type, fn) => { events[type] = fn; },
+        querySelector: selector => choices.find(choice => selector.endsWith(`[value="${choice.value}"]`)),
+        querySelectorAll: selector => selector.startsWith('input') ? choices : bubbles,
+        createElement: () => ({ setAttribute(name, value) { this[name] = value; } }),
+    };
+    const context = vm.createContext({ window, document, username, localStorage: {
+        getItem: () => saved,
+        setItem: (key, value) => writes.push([key, value]),
+    } });
+    vm.runInContext(matcher + source, context);
     events.DOMContentLoaded();
-    return { api: window.MentionAlerts, alerts, sounds, channels, window, document, events, controls,
-        Notification, requests: () => requests, context, storage };
-}
-const msg = (extra = {}) => ({ id: 42, sender: 'Claude', type: 'chat', channel: 'work', text: '@Derek please review', ...extra });
-
-test('case-insensitive complete mentions, punctuation, @all, escaped and Unicode names', () => {
-    const { mentions } = setup().api;
-    for (const text of ['@DEREK', 'Hello, @Derek!', '(@all)', '@All agents']) assert.ok(mentions(text, 'Derek'), text);
-    for (const text of ['@Derek2', '@Derek-1', '@Derek_more', 'mail@Derek', '@@Derek', '@alligator', '@all-agents']) assert.equal(mentions(text, 'Derek'), false, text);
-    assert.ok(mentions('@a.b+', 'a.b+'));
-    assert.ok(mentions('@José!', 'José'));
-    assert.equal(mentions('@José2', 'José'), false);
-    assert.equal(mentions('@all', ''), false);
-});
-
-test('default off, replay, self, non-chat, focused and unmentioned messages never notify', () => {
-    assert.equal(setup('off').api.notify(msg(), true, 'Derek'), false);
-    const s = setup();
-    for (const [message, live] of [[msg(), false], [msg({ sender: 'DEREK' }), true],
-        [msg({ type: 'join' }), true], [msg({ type: 'leave' }), true], [msg({ type: 'summary' }), true],
-        [msg({ text: 'hello' }), true]]) assert.equal(s.api.notify(message, live, 'Derek'), false);
-    s.document.hidden = false; s.document.hasFocus = () => true;
-    assert.equal(s.api.notify(msg(), true, 'Derek'), false);
-    assert.equal(s.alerts.length, 0);
-});
-
-test('background notification payload, dedupe, plain preview, focus navigation and title reset', () => {
-    const s = setup();
-    s.document.hidden = false; // Unfocused visible windows also qualify.
-    s.api.notify(msg({ text: '@Derek **review** [link](https://example.org) <b>now</b> ' + 'x'.repeat(200) }), true, 'Derek');
-    s.api.notify(msg(), true, 'Derek');
-    assert.equal(s.alerts.length, 1);
-    assert.equal(s.alerts[0].title, '[#work] Claude mentioned you');
-    assert.equal(s.alerts[0].options.tag, 'agentchattr-mention-42');
-    assert.equal(s.alerts[0].options.body.length, 120);
-    assert.ok(s.alerts[0].options.body.startsWith('@Derek review link now'));
-    assert.equal(s.sounds.length, 0);
-    assert.equal(s.document.title, '(1) Mentioned in #work · agentchattr');
-    s.api.notify(msg({ id: 43 }), true, 'Derek');
-    assert.ok(s.document.title.startsWith('(2)'));
-    s.alerts[0].onclick();
-    assert.equal(s.window.focused, true);
-    assert.deepEqual(s.channels, ['work']);
-    assert.equal(s.alerts[0].closed, true);
-    assert.equal(s.document.title, 'Team chat');
-});
-
-test('permission is requested only on selection; preference persists and sound is opt-in', async () => {
-    const s = setup('off', 'default');
-    assert.equal(s.requests(), 0);
-    await s.controls['setting-mention-alerts'].change({ target: { value: 'sound' } });
-    assert.equal(s.requests(), 1);
-    assert.equal(s.storage['agentchattr-mention-alerts'], 'sound');
-    s.api.notify(msg(), true, 'Derek');
-    assert.deepEqual(s.sounds, ['Claude']);
-    s.events.focus();
-    assert.equal(s.document.title, 'Team chat');
-});
-
-test('blocked, unsupported, dismissed, and failed notifications show status', async () => {
-    const blocked = setup('browser', 'denied');
-    const control = blocked.controls['setting-mention-alerts'];
-    assert.equal(control.value, 'off');
-    assert.equal(control.disabled, true);
-    assert.equal(blocked.controls['mention-alerts-status'].textContent, '');
-    assert.equal(blocked.controls['mention-alerts-field'].title, 'Permission blocked in browser settings');
-    await control.change({ target: { value: 'sound' } });
-    assert.equal(blocked.storage['agentchattr-mention-alerts'], 'browser');
-    blocked.api.notify(msg(), true, 'Derek');
-    assert.equal(blocked.document.title, 'Team chat');
-    assert.equal(blocked.alerts.length, 0);
-    assert.equal(blocked.requests(), 0);
-    blocked.Notification.permission = 'granted';
-    blocked.api.render();
-    assert.equal(control.value, 'browser');
-    assert.equal(control.disabled, false);
-    assert.equal(blocked.controls['mention-alerts-field'].title, 'Mention alert help');
-    const unsupported = setup('browser', 'default', false);
-    assert.equal(unsupported.controls['setting-mention-alerts'].disabled, true);
-    assert.match(unsupported.controls['mention-alerts-status'].textContent, /Not supported/);
-    const dismissed = setup('browser', 'default');
-    dismissed.Notification.requestPermission = async () => 'default';
-    await dismissed.controls['setting-mention-alerts'].change({ target: { value: 'browser' } });
-    assert.match(dismissed.controls['mention-alerts-status'].textContent, /Permission not granted/);
-    dismissed.Notification.requestPermission = async () => { throw Error('blocked'); };
-    await dismissed.controls['setting-mention-alerts'].change({ target: { value: 'browser' } });
-    assert.match(dismissed.controls['mention-alerts-status'].textContent, /could not enable/);
-});
-
-// handleServerEvent is sliced out of chat.js, so load the top-level mentionsUser helper it calls too.
-function loadMentionsUser(context) {
-    const chat = fs.readFileSync(path.join(root, 'static/chat.js'), 'utf8');
-    const start = chat.indexOf('function mentionsUser(text) {');
-    vm.runInContext(chat.slice(start, chat.indexOf('\nfunction ', start + 1)), context);
+    const api = window.MentionAlerts;
+    return {
+        choices,
+        writes,
+        mode: () => document.documentElement.dataset.mentionAlerts,
+        rename(name) {
+            context.username = window.username = name;
+            api.usernameChanged();
+        },
+        bubble(message) {
+            const bubble = { classList: { toggle: (_, on) => { bubble.direct = on; } } };
+            const header = {
+                badge: null,
+                appendChild(badge) {
+                    this.badge = badge;
+                    badge.remove = () => { this.badge = null; };
+                },
+            };
+            bubbles.push(bubble);
+            api.decorate(bubble, header, { sender: 'Claude', type: 'chat', ...message });
+            return { bubble, header };
+        },
+    };
 }
 
-test('unmentioned messages never play a sound (legacy path; opt-in alerts treat @all as a mention)', () => {
-    const s = setup('off');
-    const chat = fs.readFileSync(path.join(root, 'static/chat.js'), 'utf8');
-    const start = chat.indexOf('function handleServerEvent(event) {');
-    Object.assign(s.context, { historyLoading: false, pendingLiveEvents: [], pendingHistory: [],
-        scheduleHistoryRender() {}, Hub: { emit() {} }, soundEnabled: true, username: 'Derek',
-        appendMessage() {}, playNotificationSound: s.window.playNotificationSound });
-    loadMentionsUser(s.context);
-    vm.runInContext(chat.slice(start, chat.indexOf('\nfunction ', start + 1)), s.context);
-    for (const text of ['build finished', '@all heads up', '@Derek-bot done', 'mail a@Derek.com']) {
-        s.context.event = { type: 'message', data: msg({ id: Math.random(), text }) };
-        vm.runInContext('handleServerEvent(event)', s.context);
+test('loads legacy and current modes without writing and persists only new choices', () => {
+    for (const [stored, mode] of [
+        ['browser', 'highlight'], ['sound', 'highlight'], ['highlight', 'highlight'],
+        ['off', 'off'], [null, 'off'], ['unknown', 'off'],
+    ]) {
+        const state = setup(stored);
+        assert.equal(state.mode(), mode);
+        assert.equal(state.choices.find(choice => choice.value === mode).checked, true);
+        assert.deepEqual(state.writes, []);
+        state.choices[0].change();
+        state.choices[1].change();
+        assert.equal(state.mode(), 'highlight');
+        assert.deepEqual(state.writes, [
+            ['agentchattr-mention-alerts', 'off'], ['agentchattr-mention-alerts', 'highlight'],
+        ]);
     }
-    assert.deepEqual(s.sounds, []);
 });
 
-test('opt-in alert sound: direct @you plays, @all notifies silently', () => {
-    const s = setup('sound');
-    assert.equal(s.api.notify(msg({ id: 1, text: '@all hello' }), true, 'Derek'), true);
-    assert.equal(s.alerts.length, 1);
-    assert.deepEqual(s.sounds, []);
-    assert.equal(s.api.notify(msg({ id: 2, text: '@Derek hello' }), true, 'Derek'), true);
-    assert.equal(s.alerts.length, 2);
-    assert.deepEqual(s.sounds, ['Claude']);
-});
-
-test('your own messages never play audio, even with a saved You sound preference', () => {
-    const s = setup('sound');
-    Object.assign(s.context, { historyLoading: false, pendingLiveEvents: [], pendingHistory: [],
-        scheduleHistoryRender() {}, Hub: { emit() {} }, soundEnabled: true, username: 'Derek',
-        appendMessage() {}, playNotificationSound: s.window.playNotificationSound,
-        soundPrefs: { you: 'warm-bell' } });
-    loadMentionsUser(s.context);
-    const chat = fs.readFileSync(path.join(root, 'static/chat.js'), 'utf8');
-    const start = chat.indexOf('function handleServerEvent(event) {');
-    vm.runInContext(chat.slice(start, chat.indexOf('\nfunction ', start + 1)), s.context);
-    s.context.event = { type: 'message', data: msg({ id: 7, sender: 'Derek', text: '@claude hello' }) };
-    vm.runInContext('handleServerEvent(event)', s.context);
-    assert.deepEqual(s.sounds, []);
-});
-
-test('actual message dispatcher keeps history silent and avoids duplicate alert audio', () => {
-    const s = setup('sound');
-    const chat = fs.readFileSync(path.join(root, 'static/chat.js'), 'utf8');
-    const start = chat.indexOf('function handleServerEvent(event) {');
-    const end = chat.indexOf('\nfunction ', start + 1);
-    Object.assign(s.context, { historyLoading: false, pendingLiveEvents: [], pendingHistory: [],
-        scheduleHistoryRender() {}, Hub: { emit() {} }, soundEnabled: true, username: 'Derek',
-        appendMessage() {}, playNotificationSound: s.window.playNotificationSound });
-    loadMentionsUser(s.context);
-    vm.runInContext(chat.slice(start, end), s.context);
-    vm.runInContext('handleServerEvent({type:"history", messages:[{id:42,text:"@Derek"}]})', s.context);
-    assert.equal(s.alerts.length, 0);
-    s.context.soundEnabled = false;
-    s.context.event = { type: 'message', data: msg() };
-    vm.runInContext('handleServerEvent(event)', s.context);
-    assert.equal(s.alerts.length, 0);
-    s.context.soundEnabled = true;
-    vm.runInContext('handleServerEvent(event)', s.context);
-    assert.equal(s.alerts.length, 1);
-    assert.deepEqual(s.sounds, ['Claude']);
-});
-
-test('decision prompts alert; blocked and failed notifications preserve one legacy sound', () => {
-    for (const mode of ['browser', 'sound']) {
-        for (const failure of ['denied', 'default', 'throw']) {
-            const s = setup(mode, failure === 'throw' ? 'granted' : failure);
-            if (failure === 'throw') {
-                const Broken = function () { throw Error('desktop unsupported'); };
-                Broken.permission = 'granted';
-                s.window.Notification = s.context.Notification = Broken;
-            }
-            const chat = fs.readFileSync(path.join(root, 'static/chat.js'), 'utf8');
-            const start = chat.indexOf('function handleServerEvent(event) {');
-            Object.assign(s.context, { historyLoading: false, Hub: { emit() {} }, soundEnabled: true,
-                username: 'Derek', appendMessage() {}, playNotificationSound: s.window.playNotificationSound,
-                event: { type: 'message', data: msg({ type: 'decision' }) } });
-            loadMentionsUser(s.context);
-            vm.runInContext(chat.slice(start, chat.indexOf('\nfunction ', start + 1)), s.context);
-            vm.runInContext('handleServerEvent(event); handleServerEvent(event)', s.context);
-            assert.equal(s.alerts.length, 0);
-            assert.deepEqual(s.sounds, ['Claude'], mode + ' ' + failure);
-        }
+test('matches complete direct mentions from others using shared matching', () => {
+    const state = setup('off');
+    for (const message of [
+        { text: 'Hello, @DEREK!' }, { text: '(@Derek)', type: undefined }, { text: '@Derek', type: 'decision' },
+    ]) {
+        const { bubble, header } = state.bubble(message);
+        assert.equal(bubble.direct, true);
+        assert.equal(header.badge.textContent, '@');
+        assert.equal(header.badge.title, 'Directly mentions you');
+        assert.equal(header.badge['aria-label'], 'Directly mentions you');
     }
-    const s = setup('browser');
-    assert.equal(s.api.notify(msg({ type: 'decision' }), true, 'Derek'), true);
-    assert.equal(s.alerts.length, 1);
+    for (const message of [
+        ...['@Derek2', '@Derek-1', '@Derek_more', 'mail@Derek', '@@Derek', '@all'].map(text => ({ text })),
+        { text: '@Derek', sender: 'DEREK' }, { text: '@Derek', sender: 'system' },
+        { text: '@Derek', sender_kind: 'system', type: 'decision' }, { text: '@Derek', type: 'join' },
+    ]) {
+        const { bubble, header } = state.bubble(message);
+        assert.ok(!bubble.direct, JSON.stringify(message));
+        assert.equal(header.badge, null);
+    }
+    assert.equal(setup('highlight', 'all').bubble({ text: '@all' }).bubble.direct, false);
+});
+
+test('reclassifies mounted bubbles when the room username changes', () => {
+    const state = setup('highlight', 'Derek');
+    const previous = state.bubble({ text: '@Derek check this' });
+    const current = state.bubble({ text: '@José check this' });
+    state.rename('José');
+    assert.equal(previous.bubble.direct, false);
+    assert.equal(previous.header.badge, null);
+    assert.equal(current.bubble.direct, true);
+    assert.equal(current.header.badge.textContent, '@');
 });

@@ -1,116 +1,68 @@
-/* Opt-in alerts for live mentions. The page must remain open. */
+/* Browser-local visual indicator for direct mentions. */
 (function () {
     'use strict';
     const key = 'agentchattr-mention-alerts';
-    const modes = ['off', 'browser', 'sound'];
+    const candidates = new WeakMap();
+    const candidateSelector = '.chat-bubble, .job-msg';
+    const label = 'Directly mentions you';
     let mode = 'off';
-    try { mode = localStorage.getItem(key) || 'off'; } catch (_) { /* private storage */ }
-    if (!modes.includes(mode)) mode = 'off';
-    let pending = false;
-    let error = '';
-    let count = 0;
-    let originalTitle = null;
-    const seen = new Set();
+    try {
+        const saved = localStorage.getItem(key);
+        if (['browser', 'sound', 'highlight'].includes(saved)) mode = 'highlight';
+    } catch (_) { /* private storage */ }
 
-    function mentions(text, name, includeAll = true) {
-        if (!name || typeof text !== 'string') return false;
-        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const who = includeAll ? escaped + '|all' : escaped;
-        return new RegExp('(^|[^\\p{L}\\p{N}_@-])@(?:' + who + ')(?![\\p{L}\\p{N}_-])', 'iu').test(text);
+    function applyMode() {
+        document.documentElement.dataset.mentionAlerts = mode;
+        const choice = document.querySelector(`input[name="mention-alerts"][value="${mode}"]`);
+        if (choice) choice.checked = true;
     }
 
-    function preview(text) {
-        return String(text || '').replace(/<[^>]*>/g, '')
-            .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-            .replace(/[`*_~#>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    }
-
-    function render() {
-        const field = document.getElementById('mention-alerts-field');
-        const control = document.getElementById('setting-mention-alerts');
-        const status = document.getElementById('mention-alerts-status');
-        if (!field || !control || !status) return;
-        const supported = 'Notification' in window;
-        const blocked = supported && Notification.permission === 'denied';
-        control.value = blocked ? 'off' : mode;
-        control.disabled = blocked || pending || !supported;
-        field.title = blocked ? 'Permission blocked in browser settings' : field.dataset.help;
-        status.textContent = blocked ? '' : !supported ? '(Not supported by browser)'
-            : error || (pending ? '(Waiting for browser permission)'
-                : mode !== 'off' && Notification.permission !== 'granted' ? '(Permission not granted; select an alert option to retry)' : '');
-    }
-
-    async function changeMode(event) {
-        if (event.target.disabled || ('Notification' in window && Notification.permission === 'denied')) {
-            render();
-            return;
+    function classify(bubble, candidate) {
+        const { header, message } = candidate;
+        const name = String(window.username || '').toLowerCase();
+        const direct = name !== 'all' && message.sender.toLowerCase() !== name
+            && window.mentionsUser(message.text);
+        bubble.classList.toggle('direct-mention', direct);
+        if (direct && !candidate.badge) {
+            const badge = document.createElement('span');
+            badge.className = 'direct-mention-badge';
+            badge.textContent = '@';
+            badge.title = label;
+            badge.setAttribute('role', 'img');
+            badge.setAttribute('aria-label', label);
+            header.appendChild(badge);
+            candidate.badge = badge;
+        } else if (!direct && candidate.badge) {
+            candidate.badge.remove();
+            candidate.badge = null;
         }
-        mode = modes.includes(event.target.value) ? event.target.value : 'off';
-        error = '';
-        try { localStorage.setItem(key, mode); } catch (_) { error = '(Preference could not be saved)'; }
-        if (mode !== 'off' && 'Notification' in window && Notification.permission === 'default') {
-            pending = true;
-            render();
-            try {
-                // Called directly in the user's change handler, never on page load.
-                await Notification.requestPermission();
-            } catch (_) { error = '(Browser could not enable notifications)'; }
-            pending = false;
-        }
-        if (mode === 'off') resetTitle();
-        render();
     }
 
-    function resetTitle() {
-        if (originalTitle !== null) document.title = originalTitle;
-        originalTitle = null;
-        count = 0;
-        render();
+    function decorate(bubble, header, message) {
+        if (!bubble || !header || typeof message.sender !== 'string' || !message.sender
+            || message.sender.toLowerCase() === 'system' || message.sender_kind === 'system'
+            || !['chat', 'decision', 'suggestion'].includes(message.type || 'chat')) return;
+        const candidate = { header, message, badge: null };
+        candidates.set(bubble, candidate);
+        classify(bubble, candidate);
     }
 
-    // Returns true when this feature owns the mention's sound behavior.
-    function notify(msg, live, name) {
-        if (mode === 'off' || !live || !['chat', 'decision'].includes(msg.type) || msg.id == null || !msg.sender
-            || msg.sender.toLowerCase() === String(name).toLowerCase()
-            || !(document.hidden || !document.hasFocus()) || !mentions(msg.text, name)) return false;
-        if (seen.has(msg.id)) return true;
-        seen.add(msg.id);
-        if (seen.size > 1000) seen.delete(seen.values().next().value);
-        if ('Notification' in window && Notification.permission === 'denied') return false;
-        const channel = msg.channel || 'general';
-        if (originalTitle === null) originalTitle = document.title;
-        document.title = `(${++count}) Mentioned in #${channel} · agentchattr`;
-        if ('Notification' in window && Notification.permission === 'granted') {
-            try {
-                const alert = new Notification(`[#${channel}] ${msg.sender} mentioned you`, {
-                    body: preview(msg.text), tag: `agentchattr-mention-${msg.id}`, silent: true,
-                });
-                alert.onclick = () => {
-                    window.focus();
-                    window.switchChannel(channel);
-                    alert.close();
-                    resetTitle();
-                };
-                // Sound only for a direct @you mention; @all keeps the visual notification only.
-                if (mode === 'sound' && mentions(msg.text, name, false)) window.playNotificationSound(msg.sender);
-                return true;
-            } catch (_) {
-                error = '(Browser could not show notifications)';
-                render();
-            }
-        } else render();
-        // Let the existing sound path handle blocked/failed notifications once.
-        return false;
+    function usernameChanged() {
+        document.querySelectorAll(candidateSelector).forEach(bubble => {
+            const candidate = candidates.get(bubble);
+            if (candidate) classify(bubble, candidate);
+        });
     }
 
-    window.MentionAlerts = { notify, mentions, preview, render };
-    window.addEventListener('focus', resetTitle);
+    window.MentionAlerts = { decorate, usernameChanged };
     document.addEventListener('DOMContentLoaded', () => {
-        document.getElementById('setting-mention-alerts').addEventListener('change', changeMode);
-        render();
-        window.navigator?.permissions?.query({ name: 'notifications' }).then(permission => {
-            permission.addEventListener('change', render);
-            render();
-        }).catch(() => {});
+        document.querySelectorAll('input[name="mention-alerts"]').forEach(choice => {
+            choice.addEventListener('change', () => {
+                mode = choice.value;
+                try { localStorage.setItem(key, mode); } catch (_) { /* private storage */ }
+                applyMode();
+            });
+        });
+        applyMode();
     });
 })();
