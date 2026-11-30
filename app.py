@@ -6,6 +6,7 @@ from inspect import isawaitable
 import json
 import re as _re
 from atomic_io import atomic_write_text
+import subprocess
 import sys
 import threading
 import uuid
@@ -35,7 +36,8 @@ from session_engine import SessionEngine
 from plugin_host import ASSET_PREFIX
 from operator_auth import verify_operator
 from readiness import WEB_READY_PATH, is_loopback_request
-from subprocess_helpers import run_hidden
+import idle_shutdown
+from subprocess_helpers import git_probe as _git_probe
 
 log = logging.getLogger(__name__)
 
@@ -676,8 +678,14 @@ def configure(cfg: dict, session_token: str = ""):
     if "max_agent_hops" in room_settings:
         router.max_hops = room_settings["max_agent_hops"]
 
-    # Background thread: check for wrapper recovery flag files
-    _data_dir = Path(data_dir)
+    idle = idle_shutdown.from_config(cfg)
+    threading.Thread(target=_background_checks, args=(Path(data_dir), idle), daemon=True).start()
+    threading.Thread(target=_schedule_runner, daemon=True).start()
+
+
+def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None) -> None:
+    """Watch wrapper recovery, agent presence, and idle shutdown."""
+    import mcp_bridge
 
     _known_online: set[str] = set()  # agents we've seen join — track for leave messages
     _posted_leave: set[str] = set()  # agents we've already posted a leave for — debounce
@@ -685,155 +693,144 @@ def configure(cfg: dict, session_token: str = ""):
     _known_active = set()
     _known_needs: set[str] = set()
 
-    import idle_shutdown
-    _idle = idle_shutdown.from_config(cfg)
+    while True:
+        time.sleep(3)
+        # Recovery flags
+        try:
+            for flag in data_dir.glob("*_recovered"):
+                agent_name = flag.read_text("utf-8").strip()
+                flag.unlink()
+                store.add(
+                    "system",
+                    f"Agent routing for {agent_name} interrupted — auto-recovered. "
+                    "If agents aren't responding, try sending your message again."
+                )
+        except Exception:
+            pass
 
-    def _background_checks():
-        import time as _time
-        import mcp_bridge
+        # Pending instances (slot 2+) wait for human naming or agent claim.
+        # No auto-confirm — identity must be explicitly resolved.
 
-        while True:
-            _time.sleep(3)
-            # Recovery flags
-            try:
-                for flag in _data_dir.glob("*_recovered"):
-                    agent_name = flag.read_text("utf-8").strip()
-                    flag.unlink()
-                    store.add(
-                        "system",
-                        f"Agent routing for {agent_name} interrupted — auto-recovered. "
-                        "If agents aren't responding, try sending your message again."
-                    )
-            except Exception:
-                pass
+        # Presence expiry — post leave messages (but do NOT deregister).
+        # Deregistration only happens via /api/deregister (wrapper shutdown)
+        # OR the 60s crash timeout below.
+        # Short timeout (10s) prevents slot theft when MCP tool calls are intermittent.
+        try:
+            now = time.monotonic()
+            with mcp_bridge._presence_lock:
+                currently_online = {
+                    name for name, ts in mcp_bridge._presence.items()
+                    if now - ts < mcp_bridge.PRESENCE_TIMEOUT
+                }
+                currently_active = set()
+                for name, active in mcp_bridge._activity.items():
+                    if active:
+                        if now - mcp_bridge._activity_ts.get(name, 0) < mcp_bridge.ACTIVITY_TIMEOUT:
+                            currently_active.add(name)
+                        else:
+                            mcp_bridge._activity[name] = False  # auto-expire
 
-            # Pending instances (slot 2+) wait for human naming or agent claim.
-            # No auto-confirm — identity must be explicitly resolved.
+            _posted_leave.update(_expire_crashed_agents(now))
+            # A heartbeat may have refreshed both registration and presence
+            # while the earlier snapshot was being checked for timeouts.
+            with mcp_bridge._presence_lock:
+                currently_online = {
+                    name for name, ts in mcp_bridge._presence.items()
+                    if now - ts < mcp_bridge.PRESENCE_TIMEOUT
+                }
+            registered = set(registry.get_all_names())
 
-            # Presence expiry — post leave messages (but do NOT deregister).
-            # Deregistration only happens via /api/deregister (wrapper shutdown)
-            # OR the 60s crash timeout below.
-            # Short timeout (10s) prevents slot theft when MCP tool calls are intermittent.
-            try:
-                now = _time.monotonic()
+            # Detect registered instances going offline (leave message only)
+            timed_out = registered - currently_online
+            for name in timed_out:
+                inst = registry.get_instance(name)
+                if not inst:
+                    continue
+                # Skip names that were just renamed (not actually offline)
                 with mcp_bridge._presence_lock:
-                    currently_online = {
-                        name for name, ts in mcp_bridge._presence.items()
-                        if now - ts < mcp_bridge.PRESENCE_TIMEOUT
-                    }
-                    currently_active = set()
-                    for name, active in mcp_bridge._activity.items():
-                        if active:
-                            if now - mcp_bridge._activity_ts.get(name, 0) < mcp_bridge.ACTIVITY_TIMEOUT:
-                                currently_active.add(name)
-                            else:
-                                mcp_bridge._activity[name] = False  # auto-expire
+                    was_renamed = name in mcp_bridge._renamed_from
+                    if was_renamed:
+                        mcp_bridge._renamed_from.discard(name)
+                if was_renamed:
+                    continue
+                # Post leave message ONCE per offline transition (debounced)
+                if name not in _posted_leave:
+                    _posted_leave.add(name)
+                    store.add(name, f"{name} disconnected", msg_type="leave", channel=_agent_last_channel.get(name, _last_active_channel))
 
-                _posted_leave.update(_expire_crashed_agents(now))
-                # A heartbeat may have refreshed both registration and presence
-                # while the earlier snapshot was being checked for timeouts.
+            # Clear leave debounce for agents that came back online
+            _posted_leave.difference_update(currently_online)
+
+            # Detect other agents (non-registered) going offline
+            went_offline = (_known_online - currently_online) - timed_out
+            for name in went_offline:
+                # Skip leave messages for names that were just renamed
                 with mcp_bridge._presence_lock:
-                    currently_online = {
-                        name for name, ts in mcp_bridge._presence.items()
-                        if now - ts < mcp_bridge.PRESENCE_TIMEOUT
-                    }
-                registered = set(registry.get_all_names())
-
-                # Detect registered instances going offline (leave message only)
-                timed_out = registered - currently_online
-                for name in timed_out:
-                    inst = registry.get_instance(name)
-                    if not inst:
-                        continue
-                    # Skip names that were just renamed (not actually offline)
-                    with mcp_bridge._presence_lock:
-                        was_renamed = name in mcp_bridge._renamed_from
-                        if was_renamed:
-                            mcp_bridge._renamed_from.discard(name)
+                    was_renamed = name in mcp_bridge._renamed_from
                     if was_renamed:
-                        continue
-                    # Post leave message ONCE per offline transition (debounced)
-                    if name not in _posted_leave:
-                        _posted_leave.add(name)
-                        store.add(name, f"{name} disconnected", msg_type="leave", channel=_agent_last_channel.get(name, _last_active_channel))
+                        mcp_bridge._renamed_from.discard(name)
+                if was_renamed:
+                    continue
+                if not registry.is_registered(name) and name not in _posted_leave:
+                    _posted_leave.add(name)
+                    store.add(name, f"{name} disconnected", msg_type="leave", channel=_agent_last_channel.get(name, _last_active_channel))
 
-                # Clear leave debounce for agents that came back online
-                _posted_leave.difference_update(currently_online)
+            if _known_online != currently_online and _event_loop:
+                asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
 
-                # Detect other agents (non-registered) going offline
-                went_offline = (_known_online - currently_online) - timed_out
-                for name in went_offline:
-                    # Skip leave messages for names that were just renamed
-                    with mcp_bridge._presence_lock:
-                        was_renamed = name in mcp_bridge._renamed_from
-                        if was_renamed:
-                            mcp_bridge._renamed_from.discard(name)
-                    if was_renamed:
-                        continue
-                    if not registry.is_registered(name) and name not in _posted_leave:
-                        _posted_leave.add(name)
-                        store.add(name, f"{name} disconnected", msg_type="leave", channel=_agent_last_channel.get(name, _last_active_channel))
+            # Clear stale activity for agents that went offline
+            with mcp_bridge._presence_lock:
+                stale_active = [n for n in mcp_bridge._activity
+                                if mcp_bridge._activity.get(n) and n not in currently_online]
+                for n in stale_active:
+                    mcp_bridge._activity[n] = False
+                if stale_active:
+                    currently_active -= set(stale_active)
 
-                if _known_online != currently_online and _event_loop:
+            currently_needs = {n for n in currently_online if mcp_bridge.is_needs_input(n)}
+            if currently_needs != _known_needs:
+                _known_needs.clear()
+                _known_needs.update(currently_needs)
+                if _event_loop:
                     asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
 
-                # Clear stale activity for agents that went offline
-                with mcp_bridge._presence_lock:
-                    stale_active = [n for n in mcp_bridge._activity
-                                    if mcp_bridge._activity.get(n) and n not in currently_online]
-                    for n in stale_active:
-                        mcp_bridge._activity[n] = False
-                    if stale_active:
-                        currently_active -= set(stale_active)
+            # Broadcast status on any change (online set or activity set)
+            if currently_active != _known_active or _known_online != currently_online:
+                _known_active.clear()
+                _known_active.update(currently_active)
+                if _event_loop:
+                    asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
+            _known_online.clear()
+            _known_online.update(currently_online)
 
-                currently_needs = {n for n in currently_online if mcp_bridge.is_needs_input(n)}
-                if currently_needs != _known_needs:
-                    _known_needs.clear()
-                    _known_needs.update(currently_needs)
-                    if _event_loop:
-                        asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
+            # Idle auto-shutdown: no browser tabs and no agents connected.
+            if idle and _shutdown_hook:
+                agents_connected = len(set(registry.get_all_names()) | currently_online)
+                scheduled_work = schedules is not None and schedules.has_active()
+                if idle.check(len(ws_clients), agents_connected, now, scheduled_work=scheduled_work):
+                    log.info("Idle auto-shutdown: no browser or agents connected for %ss",
+                             int(idle.grace_seconds))
+                    _shutdown_hook()
+                    return
+        except Exception:
+            pass
 
-                # Broadcast status on any change (online set or activity set)
-                if currently_active != _known_active or _known_online != currently_online:
-                    _known_active.clear()
-                    _known_active.update(currently_active)
-                    if _event_loop:
-                        asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
-                _known_online.clear()
-                _known_online.update(currently_online)
+        try:
+            agents.dispatch_proposal_writers()
+        except OSError:
+            log.exception("Could not dispatch pending proposal requests")
 
-                # Idle auto-shutdown: no browser tabs and no agents connected.
-                if _idle and _shutdown_hook:
-                    agents_connected = len(set(registry.get_all_names()) | currently_online)
-                    scheduled_work = schedules is not None and schedules.has_active()
-                    if _idle.check(len(ws_clients), agents_connected, now, scheduled_work=scheduled_work):
-                        log.info("Idle auto-shutdown: no browser or agents connected for %ss",
-                                 int(_idle.grace_seconds))
-                        _shutdown_hook()
-                        return
-            except Exception:
-                pass
+        agents.dispatch_job_invitations(jobs)
 
-            try:
-                agents.dispatch_proposal_writers()
-            except OSError:
-                log.exception("Could not dispatch pending proposal requests")
 
-            agents.dispatch_job_invitations(jobs)
-
-    threading.Thread(target=_background_checks, daemon=True).start()
-
-    # --- Schedule runner: fires due scheduled prompts every 30s ---
-    def _schedule_runner():
-        import time as _time
-        while True:
-            _time.sleep(30)
-            try:
-                _dispatch_due_schedules()
-            except Exception:
-                log.exception("schedule runner error")
-
-    threading.Thread(target=_schedule_runner, daemon=True).start()
+def _schedule_runner() -> None:
+    """Dispatch scheduled prompts every 30 seconds."""
+    while True:
+        time.sleep(30)
+        try:
+            _dispatch_due_schedules()
+        except Exception:
+            log.exception("schedule runner error")
 
 
 def _expire_crashed_agents(now: float) -> set[str]:
@@ -2110,7 +2107,6 @@ async def upload_image(file: UploadFile = File(...), display_name: str | None = 
 async def export_history():
     """Download a zip archive of project history."""
     import archive as _archive
-    import time as _time
     try:
         zip_bytes = _archive.build_export(
             store, jobs, rules, summaries,
@@ -2118,7 +2114,7 @@ async def export_history():
         )
     except Exception as exc:
         return JSONResponse({"error": f"export failed: {exc}"}, status_code=500)
-    filename = f"agentchattr-export-{_time.strftime('%Y%m%d-%H%M%S')}.zip"
+    filename = f"agentchattr-export-{time.strftime('%Y%m%d-%H%M%S')}.zip"
     return Response(
         content=zip_bytes,
         media_type="application/zip",
@@ -3167,8 +3163,17 @@ async def heartbeat(agent_name: str, request: Request):
 @app.get("/api/platform")
 async def get_platform():
     """Return the server's platform so the web UI can match path formats."""
-    import sys
     return JSONResponse({"platform": sys.platform})
+
+
+def _file_manager_command(path: Path, *, is_file: bool) -> list[str]:
+    if sys.platform == "win32":
+        options = ["/select,"] if is_file else []
+        return ["explorer", *options, str(path)]
+    if sys.platform == "darwin":
+        options = ["-R"] if is_file else []
+        return ["open", *options, str(path)]
+    return ["xdg-open", str(path.parent if is_file else path)]
 
 
 @app.post("/api/open-path")
@@ -3180,37 +3185,16 @@ async def open_path(body: dict):
     Security note: This endpoint is intended for local-only use (127.0.0.1).
     Do not expose this server on a public network without additional access controls.
     """
-    import subprocess
-    import sys
-
     path = body.get("path", "")
     if not path:
         return JSONResponse({"error": "no path"}, status_code=400)
 
     p = Path(path).expanduser().resolve()
     try:
-        if sys.platform == "win32":
-            if p.is_file():
-                subprocess.Popen(["explorer", "/select,", str(p)])
-            elif p.is_dir():
-                subprocess.Popen(["explorer", str(p)])
-            else:
-                return JSONResponse({"error": "Path not found", "path": str(p)}, status_code=404)
-        elif sys.platform == "darwin":
-            if p.is_file():
-                subprocess.Popen(["open", "-R", str(p)])
-            elif p.is_dir():
-                subprocess.Popen(["open", str(p)])
-            else:
-                return JSONResponse({"error": "Path not found", "path": str(p)}, status_code=404)
-        else:
-            # Linux — xdg-open opens the containing folder for files
-            if p.is_file():
-                subprocess.Popen(["xdg-open", str(p.parent)])
-            elif p.is_dir():
-                subprocess.Popen(["xdg-open", str(p)])
-            else:
-                return JSONResponse({"error": "Path not found", "path": str(p)}, status_code=404)
+        is_file = p.is_file()
+        if not is_file and not p.is_dir():
+            return JSONResponse({"error": "Path not found", "path": str(p)}, status_code=404)
+        subprocess.Popen(_file_manager_command(p, is_file=is_file))
     except Exception as e:
         return JSONResponse({"error": str(e), "path": str(p)}, status_code=500)
 
@@ -3420,13 +3404,6 @@ def _read_local_version() -> str:
         return ""
 
 
-def _git_probe(*args: str) -> str:
-    return run_hidden(
-        ["git", *args], cwd=Path(__file__).parent,
-        capture_output=True, text=True, timeout=5,
-    ).stdout.strip()
-
-
 def _compute_build_version() -> str:
     """Build string shown in Help: local date-time of the running code's last commit.
 
@@ -3465,7 +3442,6 @@ def _detect_install_kind() -> str:
 
 def _fetch_latest_release() -> dict | None:
     """Fetch latest release from GitHub API, with 30-min cache."""
-    import time
     import urllib.request
 
     now = time.time()
