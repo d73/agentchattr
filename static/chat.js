@@ -1651,6 +1651,7 @@ function applyAgentConfig(data) {
     // Re-color any messages already rendered (e.g. from a reconnect)
     recolorMessages();
     updateJobReplyTargetUI();
+    if (document.querySelector('#jobs-panel:not(.hidden) #jobs-list-view:not(.hidden)')) renderJobsList();
 }
 
 // Re-apply overrides to messages, status pills and mention buttons (e.g. after a remote change).

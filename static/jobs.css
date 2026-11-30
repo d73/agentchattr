@@ -158,6 +158,41 @@
 
 .job-assignment-waiting { border-style: dashed; }
 
+.job-mention-chip {
+    position: relative;
+    font-family: inherit;
+    cursor: pointer;
+}
+
+.job-mention-chip:is(:hover, :focus-visible) {
+    outline: 1px solid currentColor;
+    z-index: 1;
+}
+
+.job-mention-chip:is(:hover, :focus-visible)::after {
+    content: attr(data-mention-tooltip) / "";
+    position: absolute;
+    inset-inline-start: 0;
+    bottom: calc(100% + 4px);
+    white-space: nowrap;
+    padding: 4px 7px;
+    border: 1px solid currentColor;
+    border-radius: var(--radius-sm);
+    background: var(--bg-msg);
+    box-shadow: 0 3px 10px #0005;
+    pointer-events: none;
+}
+
+.job-open {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    text-align: start;
+}
+
 .job-card-footer time {
     margin-inline-start: auto;
     color: var(--text-dim);
@@ -538,10 +573,12 @@ body.archive-no-select * {
 }
 
 #jobs-list:focus-visible,
-.job-card:focus-visible {
+.job-card:has(.job-open:focus-visible) {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
 }
+
+.job-open:focus-visible { outline: none; }
 
 .jobs-conv-title { flex: 1; color: var(--text); cursor: text; }
 .jobs-conv-title:hover { background: var(--white-06); }

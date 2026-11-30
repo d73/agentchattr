@@ -151,8 +151,8 @@ def check_escape_shortcut(page):
     page.set_viewport_size({"width": 1280, "height": 760})
     conversation = page.locator("#jobs-conversation-view")
     jobs_list = page.locator("#jobs-list")
-    job_row = jobs_list.locator('.job-card[data-id="42"]')
-    other_row = jobs_list.locator('.job-card[data-id="43"]')
+    job_row = jobs_list.locator('.job-card[data-id="42"] .job-open')
+    other_row = jobs_list.locator('.job-card[data-id="43"] .job-open')
     draft = conversation.get_by_role("textbox", name="Job message")
     back = conversation.get_by_role("button", name="Back to Jobs")
     recipient = conversation.locator("#job-reply-target-btn")
@@ -242,6 +242,129 @@ def check_escape_shortcut(page):
     expect(jobs_list).to_be_focused()
 
 
+def check_assignment_pills(page, url):
+    opened = []
+    sent = []
+    errors = []
+    attachment = {"kind": "file", "name": "notes.txt", "url": "/uploads/notes.txt", "size": 5}
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route(
+        "https://cdn.jsdelivr.net/**",
+        lambda route: route.fulfill(body="window.marked = {setOptions() {}, parse: text => text};"),
+    )
+    page.route_web_socket(re.compile(r"/ws\?"), lambda _: None)
+
+    def api(route):
+        request = route.request
+        job = re.search(r"/api/jobs/(\d+)/messages$", request.url)
+        if job and request.method == "GET":
+            opened.append(int(job[1]))
+            messages = [{"id": 1, "sender": "prime", "text": "Previous reply"}] if job[1] == "42" else []
+            return route.fulfill(json=messages)
+        if job and request.method == "POST":
+            sent.append(request.post_data_json)
+            return route.fulfill(json={})
+        if request.url.endswith("/api/upload"):
+            return route.fulfill(json=attachment)
+        route.fulfill(json=[] if request.url.endswith(("/messages", "/roles")) else {})
+
+    page.route("**/api/**", api)
+    page.goto(url)
+    page.evaluate("""() => {
+        agentConfig = { c2: {label: 'Build worker'}, c1: {label: 'Review worker'},
+            prime: {label: 'Prime'}, claude: {label: 'Claude'} };
+        Hub.emit('jobs', {data: [
+            {id: 42, title: 'Both pills', status: 'done', messages: [],
+                assignee: 'c2', waiting_on: 'c1', lifecycle: {core_id: 'core.active'}},
+            {id: 43, title: 'Human dependency', status: 'done', messages: [],
+                waiting_on: 'Derek', lifecycle: {core_id: 'core.active'}}
+        ]});
+    }""")
+    page.locator("#jobs-toggle").click()
+    row = page.locator('.job-card[data-id="42"]')
+    other_row = page.locator('.job-card[data-id="43"]')
+    assigned = row.get_by_role("button", name="Assigned: Build worker")
+    waiting = row.get_by_role("button", name="Waiting on: Review worker")
+    plain = row.locator(".job-open")
+    composer = page.get_by_role("textbox", name="Job message")
+    back = page.get_by_role("button", name="Back to Jobs")
+    recipient = page.locator("#job-reply-target-name")
+    preview = page.locator("#job-attachments .attachment-preview")
+    expect(other_row.get_by_text("Waiting on: Derek")).to_be_visible()
+    expect(other_row.get_by_text("Waiting for worker")).to_be_visible()
+    expect(other_row.get_by_role("button")).to_have_count(1)
+
+    assigned.hover()
+    assert "Open Job and mention c2" in assigned.evaluate(
+        "(button) => getComputedStyle(button, '::after').content"
+    )
+    row.locator(".job-status-dot").click()
+    expect(composer).to_have_value("@prime start this job")
+    expect(recipient).to_have_text("Prime")
+    assert opened == [42]
+    composer.click()
+    composer.fill("Please check with @claude.\nSecond line.")
+    page.evaluate("uploadJobImage(new File(['notes'], 'notes.txt'))")
+    expect(preview).to_contain_text("notes.txt")
+    back.click()
+
+    assigned.click()
+    expect(composer).to_be_focused()
+    expect(composer).to_have_value("@c2 Please check with @claude.\nSecond line.")
+    expect(recipient).to_have_text("Build worker")
+    expect(preview).to_have_count(1)
+    assert opened == [42, 42]
+
+    back.click()
+    expect(plain).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(assigned).to_be_focused()
+    assert "Open Job and mention c2" in assigned.evaluate(
+        "(button) => getComputedStyle(button, '::after').content"
+    )
+    page.keyboard.press("Enter")
+    expect(composer).to_have_value("@c2 Please check with @claude.\nSecond line.")
+    expect(composer).to_be_focused()
+    composer.press("Control+Home")
+    page.keyboard.insert_text("Hi. ")
+    assert opened == [42, 42, 42]
+
+    back.click()
+    other_row.locator(".job-open").click()
+    expect(composer).to_have_value("")
+    expect(preview).to_have_count(0)
+    composer.fill("Other draft")
+    back.click()
+    waiting.press("Space")
+    expect(composer).to_be_focused()
+    expect(composer).to_have_value("@c1 Hi. Please check with @claude.\nSecond line.")
+    expect(recipient).to_have_text("Review worker")
+    expect(preview).to_contain_text("notes.txt")
+    assert opened == [42, 42, 42, 43, 42]
+    assert not sent
+
+    composer.press("Enter")
+    expect(composer).to_have_value("")
+    expect(preview).to_have_count(0)
+    assert sent[0]["text"] == "@c1 Hi. Please check with @claude.\nSecond line."
+    assert sent[0]["attachments"] == [attachment]
+
+    composer.fill("Existing explicit mention: @C2")
+    back.click()
+    assigned.click()
+    expect(composer).to_be_focused()
+    expect(composer).to_have_value("Existing explicit mention: @C2")
+    back.click()
+    waiting.click()
+    expect(composer).to_have_value("@c1 Existing explicit mention: @C2")
+    expect(composer).to_be_focused()
+    assert len(sent) == 1
+    composer.press("Enter")
+    expect(composer).to_have_value("")
+    assert sent[1]["text"] == "@c1 Existing explicit mention: @C2"
+    assert not errors, errors
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--screenshot")
@@ -255,9 +378,12 @@ def main():
                 headless=True, executable_path=os.environ.get("AGENTCHATTR_TEST_BROWSER"),
             )
             page = browser.new_page(viewport={"width": 1280, "height": 760}, reduced_motion="reduce")
-            check_reply_target(page, f"http://127.0.0.1:{server.server_port}/static/index.html", args.screenshot)
+            url = f"http://127.0.0.1:{server.server_port}/static/index.html"
+            check_reply_target(page, url, args.screenshot)
+            check_assignment_pills(browser.new_page(viewport={"width": 1280, "height": 760}), url)
             browser.close()
         print("PASS: Job recipient picker, reply routing, Escape navigation, drafts and focus")
+        print("PASS: Job assignment pills, keyboard and pointer activation, attachments and outgoing mentions")
     finally:
         server.shutdown()
         server.server_close()
