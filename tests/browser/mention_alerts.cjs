@@ -21,7 +21,6 @@ function setup(saved, username = 'Derek') {
         addEventListener: (type, fn) => { events[type] = fn; },
         getElementById: id => id === 'setting-mention-alerts' ? select : null,
         querySelectorAll: () => bubbles,
-        createElement: () => ({ setAttribute(name, value) { this[name] = value; } }),
     };
     const context = vm.createContext({ window, document, username, localStorage: {
         getItem: () => saved,
@@ -40,16 +39,9 @@ function setup(saved, username = 'Derek') {
         },
         bubble(message) {
             const bubble = { classList: { toggle: (_, on) => { bubble.direct = on; } } };
-            const header = {
-                badge: null,
-                appendChild(badge) {
-                    this.badge = badge;
-                    badge.remove = () => { this.badge = null; };
-                },
-            };
             bubbles.push(bubble);
-            api.decorate(bubble, header, { sender: 'Claude', type: 'chat', ...message });
-            return { bubble, header };
+            api.decorate(bubble, { sender: 'Claude', type: 'chat', ...message });
+            return bubble;
         },
     };
 }
@@ -79,22 +71,18 @@ test('matches complete direct mentions from others using shared matching', () =>
     for (const message of [
         { text: 'Hello, @DEREK!' }, { text: '(@Derek)', type: undefined }, { text: '@Derek', type: 'decision' },
     ]) {
-        const { bubble, header } = state.bubble(message);
+        const bubble = state.bubble(message);
         assert.equal(bubble.direct, true);
-        assert.equal(header.badge.textContent, '@');
-        assert.equal(header.badge.title, 'Directly mentions you');
-        assert.equal(header.badge['aria-label'], 'Directly mentions you');
     }
     for (const message of [
         ...['@Derek2', '@Derek-1', '@Derek_more', 'mail@Derek', '@@Derek', '@all'].map(text => ({ text })),
         { text: '@Derek', sender: 'DEREK' }, { text: '@Derek', sender: 'system' },
         { text: '@Derek', sender_kind: 'system', type: 'decision' }, { text: '@Derek', type: 'join' },
     ]) {
-        const { bubble, header } = state.bubble(message);
+        const bubble = state.bubble(message);
         assert.ok(!bubble.direct, JSON.stringify(message));
-        assert.equal(header.badge, null);
     }
-    assert.equal(setup('highlight', 'all').bubble({ text: '@all' }).bubble.direct, false);
+    assert.equal(setup('highlight', 'all').bubble({ text: '@all' }).direct, false);
 });
 
 test('reclassifies mounted bubbles when the room username changes', () => {
@@ -102,8 +90,6 @@ test('reclassifies mounted bubbles when the room username changes', () => {
     const previous = state.bubble({ text: '@Derek check this' });
     const current = state.bubble({ text: '@José check this' });
     state.rename('José');
-    assert.equal(previous.bubble.direct, false);
-    assert.equal(previous.header.badge, null);
-    assert.equal(current.bubble.direct, true);
-    assert.equal(current.header.badge.textContent, '@');
+    assert.equal(previous.direct, false);
+    assert.equal(current.direct, true);
 });

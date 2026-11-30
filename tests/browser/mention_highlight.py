@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -84,8 +85,13 @@ def check_highlights(page, url, screenshots):
     def storage():
         return page.evaluate("localStorage.getItem('agentchattr-mention-alerts')")
 
-    def badge(container):
-        return container.get_by_role("img", name="Directly mentions you")
+    def expect_direct_mention(bubble, direct=True):
+        expect(bubble).to_be_visible()
+        if direct:
+            expect(bubble).to_have_class(re.compile(r"(?:^|\s)direct-mention(?:\s|$)"))
+        else:
+            expect(bubble).not_to_have_class(re.compile(r"(?:^|\s)direct-mention(?:\s|$)"))
+        expect(bubble.locator('[role="img"][aria-label="Directly mentions you"]')).to_have_count(0)
 
     def expect_mode(mode):
         expect(mention).to_have_value(mode)
@@ -102,13 +108,14 @@ def check_highlights(page, url, screenshots):
     expect(mention).to_have_attribute("title", "Highlight messages that directly mention you. This setting is saved in this browser.")
     expect(page.get_by_text("Highlight messages that directly mention you.", exact=False)).to_have_count(0)
     assert storage() == "browser"
-    expect(badge(chat)).to_be_visible()
+    expect_direct_mention(chat)
     for id_ in (2, 3, 4):
-        expect(page.locator(f"#message-{id_} .direct-mention-badge")).to_have_count(0)
+        expect_direct_mention(page.locator(f"#message-{id_} .chat-bubble"), direct=False)
 
     mention.press("Home")
     expect_mode("off")
-    expect(badge(chat)).to_be_hidden()
+    expect_direct_mention(chat)
+    expect(chat).to_have_css("box-shadow", "none")
     settings_toggle.click()
     open_settings()
     expect_mode("off")
@@ -117,8 +124,8 @@ def check_highlights(page, url, screenshots):
     open_settings()
     expect_mode("off")
     open_job()
-    expect(job_bubble).to_be_visible()
-    expect(badge(job_bubble)).to_be_hidden()
+    expect_direct_mention(job_bubble)
+    assert job_bubble.evaluate("el => getComputedStyle(el, '::before').content") == "none"
     assert page.evaluate("sounds") == []
 
     send("message", message(5, "Main chat live: @Derek"))
@@ -127,7 +134,7 @@ def check_highlights(page, url, screenshots):
     expect(page.locator("#message-5")).to_be_visible()
     live_job = page.locator("#jobs-conv-messages .job-msg[data-msg-id='12']")
     expect(live_job).to_be_visible()
-    expect(badge(live_job)).to_be_hidden()
+    expect_direct_mention(live_job)
     assert len(page.evaluate("sounds")) == 2
 
     main_live = page.locator("#message-5 .chat-bubble")
@@ -136,25 +143,25 @@ def check_highlights(page, url, screenshots):
     open_settings()
     mention.press("End")
     expect_mode("highlight")
-    expect(badge(chat)).to_have_attribute("title", "Directly mentions you")
-    expect(badge(page.locator("#message-5"))).to_be_visible()
+    expect_direct_mention(chat)
+    expect_direct_mention(page.locator("#message-5 .chat-bubble"))
     settings_toggle.click()
     open_settings()
     expect_mode("highlight")
     open_job()
-    expect(badge(job_bubble)).to_be_visible()
-    expect(badge(live_job)).to_be_visible()
+    expect_direct_mention(job_bubble)
+    expect_direct_mention(live_job)
     assert [dimensions(bubble) for bubble in mentions] == before
 
     send("message", message(6, "Main chat with Highlight enabled: @Derek"))
-    expect(badge(page.locator("#message-6"))).to_be_visible()
+    expect_direct_mention(page.locator("#message-6 .chat-bubble"))
     job_history.append(message(13, "Job with Highlight enabled: @Derek"))
     send("job", {"job_id": job["id"], "message": job_history[-1]}, action="message")
-    expect(badge(page.locator("#jobs-conv-messages .job-msg[data-msg-id='13']"))).to_be_visible()
+    expect_direct_mention(page.locator("#jobs-conv-messages .job-msg[data-msg-id='13']"))
     assert len(page.evaluate("sounds")) == 4
     page.evaluate("soundPrefs.default = 'none'")
     send("message", message(7, "Main chat with sound set to Silent: @Derek"))
-    expect(badge(page.locator("#message-7"))).to_be_visible()
+    expect_direct_mention(page.locator("#message-7 .chat-bubble"))
     assert len(page.evaluate("sounds")) == 4
     assert page.evaluate("notificationCalls") == 0
     assert page.title() == before_title
@@ -178,17 +185,17 @@ def check_highlights(page, url, screenshots):
             open_job()
 
     send("settings", {"username": "Reviewer"})
-    expect(badge(chat)).to_be_hidden()
-    expect(badge(job_bubble)).to_be_hidden()
+    expect_direct_mention(chat, direct=False)
+    expect_direct_mention(job_bubble, direct=False)
     send("settings", {"username": "Derek"})
-    expect(badge(chat)).to_be_visible()
-    expect(badge(job_bubble)).to_be_visible()
+    expect_direct_mention(chat)
+    expect_direct_mention(job_bubble)
 
     page.reload()
     page.wait_for_function("soundEnabled")
     open_settings()
     expect_mode("highlight")
-    expect(badge(chat)).to_be_visible()
+    expect_direct_mention(chat)
     assert page.evaluate("sounds") == []
     assert page.evaluate("notificationCalls") == 0
     assert not errors, errors

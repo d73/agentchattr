@@ -4963,11 +4963,9 @@ a.file-attachment:hover { border-color: var(--accent); }
 /* The same direct-mention treatment applies to chat and Job bubbles. */
 :root[data-mention-alerts="highlight"] {
     --mention-accent: #f59e0b;
-    --mention-badge: #fbbf24;
 }
 :root[data-theme="light"][data-mention-alerts="highlight"] {
     --mention-accent: #d97706;
-    --mention-badge: #92400e;
 }
 :root[data-mention-alerts="highlight"] .chat-bubble.direct-mention,
 :root[data-mention-alerts="highlight"] .job-msg.direct-mention::before {
@@ -4984,27 +4982,6 @@ a.file-attachment:hover { border-color: var(--accent); }
     z-index: -1;
     pointer-events: none;
     border-radius: 7px;
-}
-.direct-mention-badge {
-    visibility: hidden;
-    display: grid;
-    place-items: center;
-    margin-inline-start: auto;
-    min-width: 1.35em;
-    padding-inline: 0.15em;
-    border: 1px solid transparent;
-    border-radius: 999px;
-    font-weight: 700;
-    line-height: 1.25;
-}
-:root[data-mention-alerts="highlight"] .direct-mention-badge {
-    visibility: visible;
-    border-color: color-mix(in srgb, var(--mention-accent) 48%, transparent);
-    color: var(--mention-badge);
-    background: color-mix(in srgb, var(--mention-accent) 10%, var(--bg-msg));
-}
-.job-msg-header:has(.job-msg-actions) .direct-mention-badge {
-    margin-inline-end: 2.5em;
 }
 :root[data-channel-attention="flash"] .needs-you {
     animation: channel-needs-you-blink 0.7s steps(1, end) infinite;

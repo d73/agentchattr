@@ -1470,7 +1470,7 @@ function appendMessage(msg, options = {}) {
                     <button type="button" class="delete-btn" onclick="deleteClick(${msg.id}, event)" title="Delete message" aria-label="Delete message">${messageActionIcon('delete')}</button>
                 </div>
             </div>`;
-        window.MentionAlerts?.decorate(el.querySelector('.chat-bubble'), el.querySelector('.bubble-header'), msg);
+        window.MentionAlerts?.decorate(el.querySelector('.chat-bubble'), msg);
         if (todoStatus) el.classList.add('msg-todo', `msg-todo-${todoStatus}`);
         if (msg.metadata?.session_output) el.classList.add('session-output');
 
