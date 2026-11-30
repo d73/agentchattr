@@ -135,7 +135,9 @@ _MCP_INSTRUCTIONS = (
     "with its job_id and assignment_id. Acceptance sets the Job to Active and returns the instructions. "
     "Begin the work in that Job thread. A verified registered agent can create and assign a Job using job_assign.\n\n"
     "Use job_set_waiting_on to set or clear who an Active Job needs action from as its assignee or assigning leader.\n"
-    "If you are its configured assigning leader, use job_close with the Job header's lifecycle.version.\n\n"
+    "An approved active Job leader can use job_close on an Active Job in any channel, "
+    "including Jobs created manually or assigned by another leader, if no assignment is pending. "
+    "Use the Job header's lifecycle.version and, if supplied, its actual channel.\n\n"
     "CRITICAL — Proposing Jobs:\n"
     "Agents must ONLY propose jobs using chat_propose_job when explicitly asked by the user, OR when the request is a clearly 'scoped task'. "
     "A task is scoped if it has: 1) Concrete outcome, 2) Specific boundary, 3) Clear done criteria, 4) Explicit owner/intention, and 5) Appropriate size. "
@@ -1291,19 +1293,22 @@ def job_decline(job_id: int, assignment_id: str, reason: str | None = None,
 
 def job_close(job_id: int, expected_version: int, note: str | None = None,
               channel: str | None = None, ctx: Context | None = None) -> str:
-    """Complete an Active Job you assigned as a configured leader.
+    """Complete an Active Job in any channel as an approved active Job leader.
 
-    Use the lifecycle.version from the Job header as expected_version.
+    The Job must have no pending assignment. Use the Job header's lifecycle.version
+    as expected_version and pass the Job's actual channel if specifying one.
     """
     actor = _assignment_actor(ctx)
     if not actor:
-        return "Error: an authenticated assigning leader is required."
+        return "Error: an authenticated Job leader is required."
     if jobs is None:
         return "Error: the Job store is unavailable."
     try:
         effective, _, _ = job_leader_approval_status(config or {}, registry)
-        job = jobs.close_assigned(job_id, channel=_assignment_channel(job_id, channel), actor=actor,
-                                  effective_leader_ids=effective, expected_version=expected_version, note=note)
+        job = jobs.close_as_leader(job_id, channel=channel, actor=actor, effective_leader_ids=effective,
+                                   expected_version=expected_version, note=note)
+        if job is None and channel is None:
+            return f"Error: {missing_record(jobs, 'Job', job_id, 'Job not found.')}"
     except ValueError as exc:
         return f"Error: {exc}"
     except OSError:

@@ -9,6 +9,7 @@ CORE_STATUS = {alias: state for state, alias in LEGACY_STATUS.items()} | {
 }
 
 FLAGS = {"paused", "attention", "error"}
+AGENT_CLOSE_KINDS = ("assigning_agent", "job_leader")
 MANUAL_CHANGES = {
     "start": (TODO, ACTIVE),
     "return_to_backlog": (ACTIVE, TODO),
@@ -53,8 +54,8 @@ def validate_lifecycle(state):
 
 def next_lifecycle(current, event, actor_kind, *, reason=None, flags=None, approved_reopen=False):
     """Apply one event from a human or an agent authorized by the Job store."""
-    if actor_kind != "human" and (actor_kind, event) not in (
-            ("assigned_agent", "start"), ("assigning_agent", "complete")):
+    if (actor_kind != "human" and (actor_kind, event) != ("assigned_agent", "start")
+            and not (event == "complete" and actor_kind in AGENT_CLOSE_KINDS)):
         return None
     core = current["core_id"]
     updated = dict(current)
