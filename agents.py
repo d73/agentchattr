@@ -3,6 +3,8 @@
 import json
 import logging
 from pathlib import Path
+import shutil
+import stat
 import threading
 import time
 import uuid
@@ -110,6 +112,17 @@ def _spool_trigger(queue: Path, entry: dict) -> None:
     atomic_write_text(queue / f"{time.time_ns():020d}-{uuid.uuid4().hex}.json", json.dumps(entry))
 
 
+def _is_trigger_directory(path: Path) -> bool:
+    """Only clean real spool directories, leaving symlinks and junctions alone."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 class AgentTrigger:
     def __init__(self, registry, data_dir: str = "./data"):
         self._registry = registry
@@ -120,6 +133,42 @@ class AgentTrigger:
         self._proposal_dispatch_at: dict[str, float] = {}
         self._job_invitation_lock = threading.Lock()
         self._job_invitation_wakes: set[str] = set()
+        self._identity_trigger_lock = threading.Lock()
+
+    def prune_identity_triggers(self, retired_ids: set[str] | None = None):
+        """Remove stale registration queues and report dropped triggers by count."""
+        root = self._data_dir / "identity_triggers"
+        folders_removed = triggers_dropped = failures = 0
+        try:
+            with self._identity_trigger_lock:
+                _, known_ids = self._registry.get_identity_snapshot()
+                if not _is_trigger_directory(root):
+                    return
+                for queue in root.iterdir():
+                    if queue.name in known_ids or (retired_ids is not None and queue.name not in retired_ids):
+                        continue
+                    try:
+                        if not _is_trigger_directory(queue):
+                            continue
+                        for path in queue.glob("*.json"):
+                            if path.is_file():
+                                try:
+                                    path.unlink()
+                                except FileNotFoundError:
+                                    continue  # A wrapper already consumed it.
+                                triggers_dropped += 1
+                        shutil.rmtree(queue)
+                    except OSError:
+                        failures += 1
+                    else:
+                        folders_removed += 1
+        except OSError:
+            failures += 1
+        if folders_removed or triggers_dropped:
+            log.info("Removed %d stale identity trigger folders and dropped %d trigger files",
+                     folders_removed, triggers_dropped)
+        if failures:
+            log.warning("Could not finish %d stale identity trigger cleanup operations", failures)
 
     def dispatch_job_invitations(self, jobs):
         """Wake idle recipients once per connection while their invitation is pending."""
@@ -198,11 +247,12 @@ class AgentTrigger:
             if not candidates:
                 continue
             identity, queue = candidates.pop(0)
-            if not self._registry.is_active_identity(identity):
-                continue
             try:
-                queue.mkdir(parents=True, exist_ok=True)
-                path.rename(queue / path.name)
+                with self._identity_trigger_lock:
+                    if not self._registry.is_active_identity(identity):
+                        continue
+                    queue.mkdir(parents=True, exist_ok=True)
+                    path.rename(queue / path.name)
             except OSError:
                 log.exception("Could not dispatch pending proposal request %s", path.name)
                 continue
@@ -213,10 +263,11 @@ class AgentTrigger:
 
     def notify_suggestion_accepted(self, identity_id: str, channel: str, job_id: int):
         """Queue a Job wake that survives renames and cannot follow a reused ID."""
-        if not self._registry.is_active_identity(identity_id):
-            return
-        queue = self._data_dir / "identity_triggers" / identity_id
-        _spool_trigger(queue, {"channel": channel, "job_id": job_id, "kind": "suggestion_accepted"})
+        with self._identity_trigger_lock:
+            if not self._registry.is_active_identity(identity_id):
+                return
+            queue = self._data_dir / "identity_triggers" / identity_id
+            _spool_trigger(queue, {"channel": channel, "job_id": job_id, "kind": "suggestion_accepted"})
 
     def get_status(self) -> dict:
         from mcp_bridge import get_all_roles, is_online, is_active, is_needs_input, is_activity_known
@@ -268,7 +319,13 @@ class AgentTrigger:
         tracked = identity_id and mention_id is not None and job_id is None and "prompt" not in entry
         if tracked:
             entry["mention_id"] = mention_id
-        _spool_trigger(queue, entry)
+        if identity_id:
+            with self._identity_trigger_lock:
+                if not self._registry.is_known_identity(identity_id):
+                    return
+                _spool_trigger(queue, entry)
+        else:
+            _spool_trigger(queue, entry)
         if tracked:
             try:
                 self.mentions.track(identity_id, channel, mention_id)

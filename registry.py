@@ -60,11 +60,18 @@ class RuntimeRegistry:
         self._renames: dict[str, str] = {}           # old name → new name (for heartbeat redirect)
         self._reclaimable: dict[str, Instance] = {}  # name → deregistered Instance, recoverable on reconnect
         self._on_change_cbs: list = []
+        self._on_retirement_cbs: list = []
+        self.has_persisted_snapshot = False
+        self.recovered_on_load = False
         self._data_dir = Path(data_dir)
         self._profiles: dict[str, dict[str, dict]] = {}
         self._legacy_slot_names = False
         self._load_renames()
-        self._load_instances()
+        try:
+            self._load_instances()
+        except OSError:
+            log.warning("Skipped registration data cleanup because the registry could not be loaded")
+            raise
 
     # --- Setup ---
 
@@ -92,6 +99,21 @@ class RuntimeRegistry:
     def on_change(self, cb):
         """Register a callback fired after any registry mutation."""
         self._on_change_cbs.append(cb)
+
+    def on_retirement(self, cb):
+        """Register cleanup for identities that can no longer reconnect."""
+        self._on_retirement_cbs.append(cb)
+
+    def _notify_retirement(self, retired: list[Instance]):
+        if not retired or self.recovered_on_load:
+            return
+        identities = {inst.identity_id for inst in retired}
+        names = {inst.name for inst in retired}
+        for cb in self._on_retirement_cbs:
+            try:
+                cb(identities, names)
+            except Exception:
+                log.warning("Could not finish cleanup for %d retired registrations", len(identities))
 
     def _notify(self):
         for cb in self._on_change_cbs:
@@ -141,8 +163,9 @@ class RuntimeRegistry:
     def _write_instances(self, data: str) -> None:
         self._data_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(self._instances_path(), data)
+        self.has_persisted_snapshot = True
 
-    def _save_instances(self):
+    def _save_instances(self) -> bool:
         """Persist live + reclaimable instances (incl. tokens) to disk.
 
         Tokens live in the local ./data dir, consistent with the existing local-only
@@ -155,6 +178,8 @@ class RuntimeRegistry:
                 self._write_instances(data)
         except OSError:
             log.exception("Could not persist registry instances to %s", self._instances_path())
+            return False
+        return True
 
     def _load_instances(self):
         p = self._instances_path()
@@ -163,9 +188,11 @@ class RuntimeRegistry:
         except FileNotFoundError:
             return
         except ValueError as exc:
+            self.recovered_on_load = True
             repair_corrupt_json(p, type(exc).__name__, {})
             return
         if not isinstance(data, dict):
+            self.recovered_on_load = True
             repair_corrupt_json(p, "expected a registry object", {})
             return
         # Slot-based profiles were added when automatic slot 1 stopped using "-1".
@@ -216,9 +243,11 @@ class RuntimeRegistry:
                 else:
                     valid_entries[n] = d
         if damaged:
+            self.recovered_on_load = True
             repair_corrupt_json(p, "invalid registry records", data)
+        self.has_persisted_snapshot = True
 
-    def _evict_reclaimable_collisions_locked(self):
+    def _evict_reclaimable_collisions_locked(self) -> list[Instance]:
         """Drop reclaimables that collide with any live instance, by name or (base, slot).
 
         The live instance is authoritative: a reclaimable sharing its canonical name or
@@ -231,9 +260,11 @@ class RuntimeRegistry:
         """
         live_names = set(self._instances.keys())
         live_coords = {(i.base, i.slot) for i in self._instances.values()}
-        for rn in [rn for rn, ri in self._reclaimable.items()
-                   if rn in live_names or (ri.base, ri.slot) in live_coords]:
-            del self._reclaimable[rn]
+        return [
+            self._reclaimable.pop(name)
+            for name, inst in list(self._reclaimable.items())
+            if name in live_names or (inst.base, inst.slot) in live_coords
+        ]
 
     # --- Registration ---
 
@@ -327,7 +358,7 @@ class RuntimeRegistry:
             # Fresh registration supersedes reclaimable
             # identities sharing those names/(base, slot) coordinates — including custom
             # aliases that don't match `name`. Enforces fresh-wins by coordinate, not name.
-            self._evict_reclaimable_collisions_locked()
+            retired = self._evict_reclaimable_collisions_locked()
             try:
                 self._write_instances(self._serialize_instances_locked())
             except Exception:
@@ -337,6 +368,7 @@ class RuntimeRegistry:
             if expired:
                 result["_expired"] = expired
 
+        self._notify_retirement(retired)
         self._notify()
         self._save_renames()
         return result
@@ -369,11 +401,14 @@ class RuntimeRegistry:
             if reclaimable:
                 self._reclaimable[name] = inst_removed  # token recoverable on reconnect (sleep)
 
-            self._evict_reclaimable_collisions_locked()
+            retired = self._evict_reclaimable_collisions_locked()
+            if not reclaimable:
+                retired.append(inst_removed)
 
         self._notify()
         self._save_renames()
-        self._save_instances()
+        if self._save_instances():
+            self._notify_retirement(retired)
         return {"ok": True}
 
     # --- Identity Claim ---
@@ -406,12 +441,13 @@ class RuntimeRegistry:
                     self._rename_locked(inst, target_name, target_name)
                 inst.state = "active"
 
-            self._evict_reclaimable_collisions_locked()
+            retired = self._evict_reclaimable_collisions_locked()
             result = _inst_dict(inst)
 
         self._notify()
         self._save_renames()
-        self._save_instances()
+        if self._save_instances():
+            self._notify_retirement(retired)
         return result
 
     def confirm_pending(self, name: str) -> bool:
@@ -431,6 +467,7 @@ class RuntimeRegistry:
 
     def rename(self, old_name: str, new_name: str, label: str | None = None) -> dict | str:
         """Change the chat ID and display label without moving the registry slot."""
+        retired = []
         with self._lock:
             inst = self._instances.get(old_name)
             if not inst:
@@ -443,12 +480,13 @@ class RuntimeRegistry:
                 if error := self._chat_id_error_locked(new_name, inst.base, self._instances):
                     return error
                 self._rename_locked(inst, new_name, label or new_name)
-                self._evict_reclaimable_collisions_locked()
+                retired = self._evict_reclaimable_collisions_locked()
             result = _inst_dict(inst)
 
         self._notify()
         self._save_renames()
-        self._save_instances()
+        if self._save_instances():
+            self._notify_retirement(retired)
         return result
 
     def _rename_locked(self, inst: Instance, new_name: str, label: str):
@@ -511,6 +549,11 @@ class RuntimeRegistry:
             active = {inst.identity_id for inst in self._instances.values() if inst.state == "active"}
             known = {inst.identity_id for inst in (*self._instances.values(), *self._reclaimable.values())}
             return active, known
+
+    def get_known_names(self) -> set[str]:
+        """Return registered names including registrations eligible to reconnect."""
+        with self._lock:
+            return self._instances.keys() | self._reclaimable.keys()
 
     def get_active_names(self) -> list[str]:
         with self._lock:
@@ -598,6 +641,14 @@ class RuntimeRegistry:
             return any(i.identity_id == identity_id and i.state == "active"
                        for i in self._instances.values())
 
+    def is_known_identity(self, identity_id: str, *, name: str | None = None) -> bool:
+        with self._lock:
+            if name is not None:
+                inst = self._instances.get(name) or self._reclaimable.get(name)
+                return inst is not None and inst.identity_id == identity_id
+            return any(i.identity_id == identity_id
+                       for i in (*self._instances.values(), *self._reclaimable.values()))
+
     def get_active_instance_by_identity(self, identity_id: str) -> dict | None:
         with self._lock:
             for instance in self._instances.values():
@@ -620,6 +671,7 @@ class RuntimeRegistry:
         result = None
         reactivated = False
         changed = False
+        retired = []
         with self._lock:
             for inst in self._instances.values():
                 if inst.token == token:
@@ -633,7 +685,7 @@ class RuntimeRegistry:
                 # rename-back). Drop it rather than reviving a colliding second instance.
                 if any(li.base == inst.base and li.slot == inst.slot
                        for li in self._instances.values()):
-                    del self._reclaimable[name]
+                    retired.append(self._reclaimable.pop(name))
                     changed = True
                     continue
                 inst.state = "active"
@@ -646,8 +698,8 @@ class RuntimeRegistry:
                 break
         if reactivated:
             self._notify()
-        if changed:
-            self._save_instances()
+        if changed and self._save_instances():
+            self._notify_retirement(retired)
         return result
 
     def get_pending(self) -> list[dict]:
