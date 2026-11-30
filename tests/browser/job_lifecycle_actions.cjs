@@ -8,53 +8,28 @@ const jobs = fs.readFileSync(path.join(root, 'jobs.js'), 'utf8');
 const chat = fs.readFileSync(path.join(root, 'chat.js'), 'utf8');
 const between = (source, start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
 
-test('the picker contains only the four approved types and uses Orch presence', () => {
-    const jobPresentations = new Map();
-    const picker = { options: [{}], value: 'orch' };
-    const ctx = vm.createContext({
-        jobPresentations, renderJobsList() {},
-        document: { getElementById: () => null, querySelector: () => picker },
-    });
-    vm.runInContext(
-        between(jobs, 'const proposalWriterOptions', 'function jobPresentation(job)')
-        + between(jobs, 'function updateOrchWriterAvailability', 'function showConvertToJobModal'), ctx,
-    );
-    assert.deepEqual(Array.from(vm.runInContext('proposalWriterOptions.map(([key]) => key)', ctx)),
-        ['orch', 'antigravity', 'claude', 'codex']);
-    assert.equal(ctx.updateOrchWriterAvailability(picker), false);
-    assert.equal(picker.options[0].disabled, true);
-    assert.equal(picker.value, 'antigravity');
-    const update = ctx.registerJobPresentation('custom-orch-id', {});
-    update([], { kind: 'workflow-coordinator', pluginId: 'different-id', online: true });
-    assert.equal(picker.options[0].disabled, true);
-    update([], { kind: 'workflow-coordinator', pluginId: 'custom-orch-id', online: true });
-    assert.equal(ctx.updateOrchWriterAvailability(picker), true);
-    assert.equal(picker.options[0].disabled, false);
+test('the picker contains only the approved manual proposal writers', () => {
+    const ctx = vm.createContext({});
+    vm.runInContext(between(jobs, 'const proposalWriterOptions', 'const jobAssignmentRoles'), ctx);
+    const options = vm.runInContext('proposalWriterOptions.map(row => [...row])', ctx);
+    assert.deepEqual(JSON.parse(JSON.stringify(options)),
+        [['antigravity', 'Agy (Default)'], ['claude', 'Claude'], ['codex', 'Codex']]);
 });
 
-test('the Job list uses canonical lifecycle stages when the coordinator is offline', () => {
-    const ctx = vm.createContext({
-        jobPresentations: new Map(), renderJobsList() {},
-    });
-    vm.runInContext(
-        between(jobs, 'const jobPipelineLabels', '// Message Renderers'), ctx,
-    );
-    const update = ctx.registerJobPresentation('orch', {
-        awaiting_approval: 'Awaiting approval', 'orch.coding': 'Coding',
-    });
-    const job = {
-        id: 7, uid: 'job-abc', status: 'done',
-        lifecycle: { stage_id: 'orch.coding', flags: [] },
-    };
+test('plugin presentation binds to the Job UID and falls back to manual status without a row', () => {
+    const ctx = vm.createContext({ jobPresentations: new Map(), renderJobsList() {} });
+    vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers'), ctx);
+    const update = ctx.registerJobPresentation('presentation-plugin', { awaiting_approval: 'Awaiting approval' });
+    const job = { id: 7, uid: 'job-abc', status: 'done', lifecycle: { flags: [] } };
+    const manual = { filter: 'active_coding', workflow: false, attention: false };
     update([{ id: 7, uid: 'different-job', stage: 'awaiting_approval', attention: true }]);
-    assert.deepEqual({ ...ctx.jobPresentation(job) }, { filter: 'active_coding', workflow: true, attention: false });
+    assert.deepEqual({ ...ctx.jobPresentation(job) }, manual);
     update([{ id: 7, uid: 'job-abc', stage: 'awaiting_approval', attention: true }]);
     assert.deepEqual({ ...ctx.jobPresentation(job) }, {
-        filter: 'active_coding', workflow: true, attention: true, assignments: null,
+        filter: 'awaiting_approval', workflow: true, attention: true, assignments: null,
     });
     update([]);
-    assert.deepEqual({ ...ctx.jobPresentation(job) }, { filter: 'active_coding', workflow: true, attention: false });
-    assert.deepEqual({ ...ctx.jobPresentation({ status: 'open' }) }, { filter: 'scoping', workflow: false, attention: false });
+    assert.deepEqual({ ...ctx.jobPresentation(job) }, manual);
 });
 
 test('Job cards distinguish current assignments, known-empty rows, and unavailable snapshots', () => {
@@ -68,23 +43,21 @@ test('Job cards distinguish current assignments, known-empty rows, and unavailab
         },
     });
     vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers'), ctx);
-    const update = ctx.registerJobPresentation('orch', { 'orch.coding': 'Coding', 'orch.done': 'Done' });
-    const job = { uid: 'current', id: 7, status: 'done', assignee: 'orch', lifecycle: {
-        managed_by: 'orch', stage_id: 'orch.coding',
-    } };
-    const row = { id: 7, uid: 'current', stage: 'orch.coding' };
+    const update = ctx.registerJobPresentation('presentation-plugin', { 'active_coding': 'Coding', 'done': 'Done' });
+    const job = { uid: 'current', id: 7, status: 'done' };
+    const row = { id: 7, uid: 'current', stage: 'active_coding' };
     const workers = [
         { name: 'C3', role: 'code', task: 'recovery-identity', state: 'busy' },
         { name: 'Claude', role: 'review', task: 'review "recovery"', state: 'reserved' },
         { name: '<C4>', role: 'spec-review', task: 'recovery-spec', state: 'busy' },
     ];
     const chips = (card = job) => ctx.jobAssignmentChips(card, ctx.jobPresentation(card));
-    const online = { kind: 'workflow-coordinator', pluginId: 'orch', online: true };
+    const online = { kind: 'workflow-coordinator', pluginId: 'presentation-plugin', online: true };
     assert.match(chips({ status: 'open', assignee: 'codex' }), /Assigned: Codex/);
     assert.match(chips({ status: 'open' }), /Waiting for worker/);
-    assert.equal(chips(), '');
+    assert.match(chips(), /Waiting for worker/);
     update([{ ...row, uid: 'old', assignments: workers }], online);
-    assert.equal(chips(), '');
+    assert.match(chips(), /Waiting for worker/);
 
     update([{ ...row, assignments: workers }], online);
     const withWorkers = chips();
@@ -110,7 +83,7 @@ test('Job cards distinguish current assignments, known-empty rows, and unavailab
     assert.equal(chips(), '');
 });
 
-test('status pills select across manual and Orch Jobs while preserving reorder restrictions', () => {
+test('status pills select across manual and plugin-presented Jobs while preserving reorder restrictions', () => {
     const document = { getElementById: () => list, createElement: node };
     function node() {
         const children = [];
@@ -132,9 +105,9 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     const ctx = vm.createContext({
         jobsData: [
             { id: 1, title: 'Manual work', status: 'done', assignee: 'C1', channel: 'project', created_at: 1795856000 },
-            { id: 2, title: 'Plan', status: 'open', channel: 'coordination', lifecycle: { stage_id: 'orch.planning' } },
-            { id: 3, title: 'Ready', status: 'open', lifecycle: { stage_id: 'orch.ready' } },
-            { id: 4, title: 'Cancelled', status: 'archived', lifecycle: { stage_id: 'orch.cancelled' } },
+            { id: 2, title: 'Plan', status: 'open', channel: 'coordination' },
+            { id: 3, title: 'Ready', status: 'open' },
+            { id: 4, title: 'Cancelled', status: 'archived' },
         ],
         jobPresentations: new Map(), _expandedGroups: new Set(), jobUnread: {},
         _compareJobsForList: (a, b) => a.id - b.id,
@@ -143,10 +116,15 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     });
     vm.runInContext(between(jobs, 'const jobPipelineLabels', '// Message Renderers')
         + between(jobs, 'function renderJobsList', '// Job conversation view'), ctx);
-    ctx.registerJobPresentation('orch', {
-        scoping: 'Scoping', active_coding: 'Active coding', 'orch.planning': 'Planning', 'orch.ready': 'Ready',
-        'orch.cancelled': 'Cancelled', 'orch.in_review': 'In review', 'orch.done': 'Done',
-    });
+    const update = ctx.registerJobPresentation('presentation-plugin', { active_coding: 'Active coding', done: 'Done' });
+    ctx.jobsData[1].uid = 'plan';
+    ctx.jobsData[2].uid = 'ready';
+    ctx.jobsData[3].uid = 'cancelled';
+    update([
+        { uid: 'plan', stage: 'active_coding' },
+        { uid: 'ready', stage: 'active_coding' },
+        { uid: 'cancelled', stage: 'done' },
+    ]);
     const [filters] = list.children;
     const headers = list.children.filter(child => child.className?.startsWith('jobs-group-header'));
     assert.deepEqual(headers.map(header => header.textContent), [
@@ -200,77 +178,6 @@ test('status pills select across manual and Orch Jobs while preserving reorder r
     assert.equal(shownGroups().length, 5);
 });
 
-test('Orch brief messages expose readable fields and keep escaped JSON in a closed disclosure', () => {
-    const ctx = vm.createContext({ window: {
-        escapeHtml: text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
-    } });
-    vm.runInContext(between(jobs, 'function renderOrchEvent', '// Job attachments'), ctx);
-    const raw = 'orch-event ' + JSON.stringify({ v: 1, kind: 'brief', revision: 2, brief: {
-        repo: 'team/repo', outcome: 'Show <img> safely', checks: ['Check results'],
-        constraints: ['Use existing hooks'], gates: ['spec'],
-    } });
-    const html = ctx.renderOrchEvent(raw);
-    assert.match(html, /<details class="job-event">/);
-    assert.match(html, /<h3>Brief · Rev 2<\/h3>/);
-    assert.match(html, /<h4>What<\/h4><p>Show &lt;img&gt; safely<\/p>/);
-    assert.match(html, /<h4>Done when<\/h4><ul><li>Check results<\/li>/);
-    assert.match(html, /<h4>Limits<\/h4><ul><li>Use existing hooks<\/li>/);
-    assert.match(html, /<h4>Gates<\/h4>.*>Spec<\/span>/);
-    assert.doesNotMatch(html, /<img>/);
-    assert.doesNotMatch(ctx.renderOrchEvent('orch-event {"v":1,"kind":"ack"}'), /<article/);
-    assert.equal(ctx.renderOrchEvent('orch-event {invalid'), null);
-    assert.equal(ctx.renderOrchEvent('See the orch-event payload'), null);
-});
-
-test('Auto and the mention card use the same single POST and keep focus in main chat', async () => {
-    const sent = [];
-    const opened = [];
-    const jobsData = [];
-    const focused = [];
-    const ctx = vm.createContext({
-        window: { SESSION_TOKEN: 'session', async requireOk() {} }, jobsData,
-        document: { getElementById: id => ({ focus() { focused.push(id); } }) },
-        async openJobFromBreadcrumb(id) { opened.push(id); },
-        async fetch(path, options) {
-            sent.push([path, JSON.parse(options.body)]);
-            return { async json() { return { job: { id: 24 }, created: false }; } };
-        },
-    });
-    vm.runInContext(between(jobs, 'async function postJobAction', 'function closeConvertJobModal'), ctx);
-    await ctx.createOrchJob(42);
-    await ctx.window.createOrchJobFromCard({ disabled: false }, 42, 90);
-    assert.deepEqual(sent, [
-        ['/api/jobs/orch-intake', { source_msg_id: 42, proposal_writer: 'orch' }],
-        ['/api/jobs/orch-intake', { source_msg_id: 42, proposal_writer: 'orch', card_msg_id: 90 }],
-    ]);
-    assert.deepEqual(opened, []);
-    assert.deepEqual(focused, ['input', 'input']);
-    assert.equal(jobsData.length, 1);
-});
-
-test('the read-only history mode requires persisted activation, even for an Orch-managed Job', () => {
-    const ctx = vm.createContext({});
-    vm.runInContext(between(jobs, 'function isOrchManagedJob', 'const jobHistoryJumpIcon'), ctx);
-    assert.equal(ctx.jobUsesOrchHistory({ lifecycle: { managed_by: 'manual' } }), false);
-    assert.equal(ctx.jobUsesOrchHistory({ lifecycle: { managed_by: 'orch' } }), false);
-    assert.equal(ctx.jobUsesOrchHistory({ lifecycle: { managed_by: 'orch' }, orch_workflow_active: true }), true);
-});
-
-test('a deleted history target does not switch channels or disturb the current focus', async () => {
-    const requests = [];
-    const ctx = vm.createContext({
-        SESSION_TOKEN: 'session',
-        fetch: async (url, options) => {
-            requests.push([url, options.headers['X-Session-Token']]);
-            return { status: 404 };
-        },
-        switchChannel: () => assert.fail('A missing exact message must not switch channels'),
-    });
-    vm.runInContext(between(chat, 'async function showOrchHistoryMessage', 'window.showOrchHistoryMessage'), ctx);
-    await assert.rejects(() => ctx.showOrchHistoryMessage('orch-uuid', 11542, 'old-channel'), /no longer available/);
-    assert.deepEqual(requests, [['/api/jobs/orch-uuid/orch-history/11542', 'session']]);
-});
-
 function decisionCard(status, result) {
     const requested = [];
     const makeNode = () => ({ classList: { add() {} }, setAttribute() {} });
@@ -294,16 +201,23 @@ function decisionCard(status, result) {
     return { ctx, button, card, requested };
 }
 
-test('the first gate click sends only the session token and records the returned choice', async () => {
-    const { ctx, button, card, requested } = decisionCard(200, { choice: 'Start' });
-    await ctx.resolveBoundJobDecision({ id: 7, metadata: {
-        orch_gate: { job_uid: 'job-abc', gate: 'staffing', revision: 2 },
-    } }, 'Start', button);
+test('clarification keeps a reopen decision pending and approval resolves it', async () => {
+    const result = { request: { status: 'pending' } };
+    const { ctx, button, card, requested } = decisionCard(200, result);
+    const msg = { id: 7, metadata: {
+        job_reopen: { job_id: 24, job_uid: 'job-abc', expected_version: 8, request_id: 'request-a' },
+    } };
+    await ctx.resolveBoundJobDecision(msg, 'Needs clarification', button);
+    assert.equal(button.disabled, false);
+    assert.equal(card.children[0].textContent, 'You chose: Needs clarification');
+    result.request.status = 'approved';
+    await ctx.resolveBoundJobDecision(msg, 'Approve', button);
     const [[path, headers, body]] = requested;
-    assert.equal(path, '/api/jobs/job-abc/orch-gates/7/resolve');
+    assert.equal(path, '/api/jobs/24/reopen-requests/request-a/decision');
     assert.deepEqual({ ...headers }, { 'Content-Type': 'application/json', 'X-Session-Token': 'session' });
-    assert.deepEqual(body, { gate: 'staffing', revision: 2, choice: 'Start' });
-    assert.equal(card.children[0].textContent, 'You chose: Start');
+    assert.deepEqual(body, { job_uid: 'job-abc', expected_version: 8, decision: 'clarify' });
+    assert.equal(requested[1][2].decision, 'approve');
+    assert.equal(card.children[0].textContent, 'You chose: Approve');
 });
 
 test('a stale Reopen click shows feedback inline and does not retry', async () => {
