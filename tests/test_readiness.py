@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import unittest
@@ -43,10 +44,21 @@ class ReadinessTests(unittest.TestCase):
 
     def start_server(self, name, web, http, sse):
         log_path = self.temp / f"{name}.log"
+        command = [sys.executable, "-u"]
+        if sys.platform == "win32" and sys.prefix != sys.base_prefix:
+            # Launch Python directly so stopping it cannot leave a venv launcher child behind.
+            command = [
+                sys._base_executable, "-u", "-c",
+                "import runpy, site, sys\n"
+                "site.addsitedir(sys.argv[1])\n"
+                "sys.argv = sys.argv[2:]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')",
+                sysconfig.get_path("purelib"),
+            ]
         with log_path.open("w", encoding="utf-8") as log:
             process = subprocess.Popen(
                 [
-                    sys.executable, "-u", str(ROOT / "run.py"),
+                    *command, str(ROOT / "run.py"),
                     "--port", str(web), "--mcp-http-port", str(http), "--mcp-sse-port", str(sse),
                     "--data-dir", str(self.temp / name), "--upload-dir", str(self.temp / f"{name}-uploads"),
                 ],
@@ -60,15 +72,7 @@ class ReadinessTests(unittest.TestCase):
     @staticmethod
     def stop_server(process):
         if process.poll() is None:
-            if sys.platform == "win32":
-                # A venv's Windows launcher can start a separate Python child.
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=False,
-                )
-            else:
-                process.terminate()
+            process.terminate()
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
