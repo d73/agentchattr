@@ -143,7 +143,103 @@ def check_reply_target(page, url, screenshot):
     assert bounds["x"] + bounds["width"] <= panel_bounds["x"] + panel_bounds["width"]
     draft.click()
     expect(menu).to_be_hidden()
+    check_escape_shortcut(page)
     assert not errors, errors
+
+
+def check_escape_shortcut(page):
+    page.set_viewport_size({"width": 1280, "height": 760})
+    conversation = page.locator("#jobs-conversation-view")
+    jobs_list = page.locator("#jobs-list")
+    job_row = jobs_list.locator('.job-card[data-id="42"]')
+    other_row = jobs_list.locator('.job-card[data-id="43"]')
+    draft = conversation.get_by_role("textbox", name="Job message")
+    back = conversation.get_by_role("button", name="Back to Jobs")
+    recipient = conversation.locator("#job-reply-target-btn")
+    picker = conversation.locator("#job-mention-menu")
+    expect(back).to_have_attribute("title", "Back to Jobs (Esc)")
+    expect(back.locator("kbd")).to_have_text("Esc")
+
+    draft.fill("  Draft for Job #42\nSecond line  ")
+    recipient.click()
+    expect(picker).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(picker).to_be_hidden()
+    expect(conversation).to_be_visible()
+    expect(recipient).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(conversation).to_be_hidden()
+    expect(job_row).to_be_focused()
+
+    page.evaluate("""() => Hub.emit('job', {action: 'create',
+        data: {id: 43, title: 'Other Job', status: 'open', messages: []}})""")
+    other_row.click()
+    expect(draft).to_have_value("")
+    draft.fill("Draft for Job #43")
+    back.click()
+    expect(other_row).to_be_focused()
+    job_row.press("Enter")
+    expect(draft).to_have_value("  Draft for Job #42\nSecond line  ")
+
+    title = conversation.locator("#jobs-conv-title")
+    title.click()
+    title.locator("input").fill("Discard this title")
+    page.keyboard.press("Escape")
+    expect(title).to_have_text("Review")
+    expect(conversation).to_be_visible()
+    first_message = conversation.locator(".job-msg").first
+    first_message.hover()
+    first_message.get_by_role("button", name="DEL", exact=True).click()
+    expect(first_message.get_by_role("button", name="No")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(first_message.get_by_role("button", name="No")).to_have_count(0)
+    expect(conversation).to_be_visible()
+
+    page.evaluate("""() => {
+        const originalFetch = window.fetch;
+        window.fetch = (url, options) => {
+            if (url !== '/api/jobs/42/messages' || options?.method !== 'POST') {
+                return originalFetch(url, options);
+            }
+            return new Promise(resolve => {
+                window.finishJobTestSend = () => resolve(new Response('{}'));
+            });
+        };
+    }""")
+    draft.press("Enter")
+    page.keyboard.press("Escape")
+    other_row.click()
+    expect(draft).to_have_value("Draft for Job #43")
+    page.evaluate("window.finishJobTestSend()")
+    page.wait_for_function("!jobDrafts.has(42)")
+    expect(draft).to_have_value("Draft for Job #43")
+    back.click()
+    job_row.click()
+    expect(draft).to_have_value("")
+
+    page.evaluate("""() => Hub.emit('job', {action: 'update', data: {
+        id: 43, title: 'Other Job', status: 'archived', messages: [],
+        lifecycle: {core_id: 'core.closed', close_outcome: 'completed', version: 2}
+    }})""")
+    page.evaluate("openJobFromBreadcrumb(43)")
+    reopen = conversation.get_by_role("button", name="Request reopen")
+    reopen.click()
+    form = conversation.locator("#job-reopen-form")
+    expect(form).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(form).to_be_hidden()
+    expect(reopen).to_be_focused()
+    expect(conversation).to_be_visible()
+
+    page.evaluate("openJobFromBreadcrumb(42)")
+    page.evaluate("""() => {
+        registerJobPresentation('test', {});
+        selectedJobStatuses.delete('scoping');
+    }""")
+    page.keyboard.press("Escape")
+    expect(conversation).to_be_hidden()
+    expect(job_row).to_have_count(0)
+    expect(jobs_list).to_be_focused()
 
 
 def main():
@@ -161,7 +257,7 @@ def main():
             page = browser.new_page(viewport={"width": 1280, "height": 760}, reduced_motion="reduce")
             check_reply_target(page, f"http://127.0.0.1:{server.server_port}/static/index.html", args.screenshot)
             browser.close()
-        print("PASS: inline Job recipient picker, keyboard, mention autocomplete and reply routing")
+        print("PASS: Job recipient picker, reply routing, Escape navigation, drafts and focus")
     finally:
         server.shutdown()
         server.server_close()
