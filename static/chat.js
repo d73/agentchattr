@@ -936,9 +936,7 @@ function handleServerEvent(event) {
         }
     } else if (event.type === 'message') {
         if (document.getElementById(`message-${event.data.id}`)) return;
-        const mentionAlert = window.MentionAlerts.notify(event.data, soundEnabled, username);
-        // The mention preference owns sound for opted-in mention alerts.
-        if (!mentionAlert && soundEnabled && mentionsUser(event.data.text) && (document.hidden || !document.hasFocus()) && event.data.type !== 'join' && event.data.type !== 'leave' && event.data.type !== 'summary' && event.data.sender && event.data.sender.toLowerCase() !== username.toLowerCase()) {
+        if (soundEnabled && mentionsUser(event.data.text) && (document.hidden || !document.hasFocus()) && event.data.type !== 'join' && event.data.type !== 'leave' && event.data.type !== 'summary' && event.data.sender && event.data.sender.toLowerCase() !== username.toLowerCase()) {
             playNotificationSound(event.data.sender);
         }
         appendMessage(event.data);
@@ -1474,6 +1472,7 @@ function appendMessage(msg, options = {}) {
                     <button type="button" class="delete-btn" onclick="deleteClick(${msg.id}, event)" title="Delete message" aria-label="Delete message">${messageActionIcon('delete')}</button>
                 </div>
             </div>`;
+        window.MentionAlerts?.decorate(el.querySelector('.chat-bubble'), el.querySelector('.bubble-header'), msg);
         if (todoStatus) el.classList.add('msg-todo', `msg-todo-${todoStatus}`);
         if (msg.metadata?.session_output) el.classList.add('session-output');
 
@@ -2653,7 +2652,9 @@ function applySettings(data, appearanceRequestId) {
         if (subInput && document.activeElement !== subInput) subInput.value = data.subtitle;
     }
     if (data.username) {
+        const usernameChanged = username !== data.username;
         username = data.username;
+        if (usernameChanged) window.MentionAlerts?.usernameChanged();
         updateRoomSubtitle();
         document.getElementById('sender-label').textContent = username;
         const nameInput = document.getElementById('setting-username');
@@ -2792,7 +2793,6 @@ function toggleSettings() {
         closeSidePanel('settings');
         return;
     }
-    window.MentionAlerts.render();
     window._preserveScroll(() => {
         for (const section of bar.querySelectorAll('.settings-section[open]')) section.open = false;
         setSidePanelOpen('settings', true);

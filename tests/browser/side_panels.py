@@ -117,15 +117,9 @@ def check_panels(page, url, screenshots):
     expect(settings.get_by_role("button", name="Import history")).to_be_visible()
     alerts.locator("summary").click()
     expect(settings.get_by_role("group", name="Per-agent sounds").get_by_label("Codex sound")).to_be_visible()
-    page.evaluate("""() => {
-        Object.defineProperty(Notification, 'permission', { value: 'denied', configurable: true });
-        MentionAlerts.render();
-    }""")
-    mention_alerts = alerts.get_by_role("combobox", name="Mention alerts")
-    expect(mention_alerts).to_be_disabled()
-    expect(mention_alerts).to_have_value("off")
-    expect(alerts.locator("#mention-alerts-status")).to_be_empty()
-    expect(alerts.locator("#mention-alerts-field")).to_have_attribute("title", "Permission blocked in browser settings")
+    mention_alerts = alerts.get_by_role("radiogroup", name="Mention alerts")
+    expect(mention_alerts.get_by_role("radio", name="Off")).to_be_checked()
+    expect(mention_alerts.get_by_role("radio", name="Highlight")).to_be_enabled()
     attention_sound = alerts.get_by_role("combobox", name="Needs attention sound")
     assert attention_sound.locator("option").all_text_contents()[:2] == ["Use Default", "Use agent's sound"]
     expect(attention_sound).to_have_value("")
