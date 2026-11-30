@@ -8,8 +8,10 @@ import time
 import threading
 import uuid
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 
+from attachment_storage import UPLOAD_URL_PREFIX, upload_references
 from atomic_io import atomic_write_text
 
 log = logging.getLogger(__name__)
@@ -335,6 +337,19 @@ class MessageStore:
             )
             return [json.loads(payload) for (payload,) in rows]
 
+    @contextmanager
+    def locked_attachment_messages(self):
+        """Stream attachment-bearing records while preventing concurrent chat writes."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT payload FROM messages WHERE instr(payload, ?) > 0",
+                (UPLOAD_URL_PREFIX,),
+            )
+            try:
+                yield (json.loads(payload) for (payload,) in rows)
+            finally:
+                rows.close()
+
     def delete(self, msg_ids: list[int]) -> list[int]:
         """Delete messages by ID. Returns list of IDs actually deleted."""
         deleted = []
@@ -344,10 +359,7 @@ class MessageStore:
                 position, msg = self._message_row(mid)
                 if msg is None:
                     continue
-                for att in msg.get("attachments", []):
-                    url = att.get("url", "")
-                    if url.startswith("/uploads/"):
-                        deleted_attachments.append(url.split("/")[-1])
+                deleted_attachments.extend(path.split("/")[-1] for path in upload_references([msg]))
                 self._todos.pop(mid, None)
                 self._db.execute("DELETE FROM messages WHERE position = ?", (position,))
                 deleted.append(mid)
