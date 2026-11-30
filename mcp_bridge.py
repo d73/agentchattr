@@ -1199,14 +1199,18 @@ mcp_sse = _create_server(8201)   # SSE for Gemini
 # (store is set by run.py before starting)
 
 
-def run_http_server(plugin_tools=()):
+def run_http_server(plugin_tools=(), readiness=None):
     """Block — run streamable-http MCP in a background thread."""
     server = _create_server(mcp_http.settings.port, plugin_tools) if plugin_tools else mcp_http
+    if readiness is not None:
+        readiness.install_route(server, "mcp_http")
     server.run(transport="streamable-http")
 
 
-def run_sse_server(plugin_tools=()):
+def run_sse_server(plugin_tools=(), readiness=None):
     """Block — run SSE MCP in a background thread."""
     server = _create_server(mcp_sse.settings.port, plugin_tools) if plugin_tools else mcp_sse
+    if readiness is not None:
+        readiness.install_route(server, "mcp_sse")
     server.run(transport="sse")
 
