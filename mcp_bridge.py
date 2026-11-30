@@ -132,7 +132,8 @@ _MCP_INSTRUCTIONS = (
     "If a Job header includes a pending assignment for your authenticated identity, call job_accept or job_decline "
     "with its job_id and assignment_id. Acceptance sets the Job to Active and returns the instructions. "
     "Begin the work in that Job thread. A verified registered agent can create and assign a Job using job_assign.\n\n"
-    "Use job_set_waiting_on to set or clear the person your Active Job needs action from.\n\n"
+    "Use job_set_waiting_on to set or clear who an Active Job needs action from as its assignee or assigning leader.\n"
+    "If you are its configured assigning leader, use job_close with the Job header's lifecycle.version.\n\n"
     "CRITICAL — Proposing Jobs:\n"
     "Agents must ONLY propose jobs using chat_propose_job when explicitly asked by the user, OR when the request is a clearly 'scoped task'. "
     "A task is scoped if it has: 1) Concrete outcome, 2) Specific boundary, 3) Clear done criteria, 4) Explicit owner/intention, and 5) Appropriate size. "
@@ -1215,15 +1216,42 @@ def job_decline(job_id: int, assignment_id: str, reason: str | None = None,
     return _decide_assignment(job_id, assignment_id, channel, ctx, accept=False, reason=reason)
 
 
-def job_set_waiting_on(job_id: int, waiting_on: str | None, ctx: Context | None = None) -> str:
-    """Set who your Active Job is waiting on. Use an exact agent chat ID, Derek, or null to clear."""
+def job_close(job_id: int, expected_version: int, note: str | None = None,
+              channel: str | None = None, ctx: Context | None = None) -> str:
+    """Complete an Active Job you assigned as a configured leader.
+
+    Use the lifecycle.version from the Job header as expected_version.
+    """
     actor = _assignment_actor(ctx)
     if not actor:
-        return "Error: an authenticated Job assignee is required."
+        return "Error: an authenticated assigning leader is required."
     if jobs is None:
         return "Error: the Job store is unavailable."
     try:
-        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor)
+        job = jobs.close_assigned(job_id, channel=_assignment_channel(job_id, channel), actor=actor,
+                                  config=config or {}, expected_version=expected_version, note=note)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except OSError:
+        log.exception("Could not persist Job close")
+        return "Error: the Job close could not be saved."
+    if job is None:
+        return "Error: Job not found in this channel."
+    lifecycle = job["lifecycle"]
+    return json.dumps({"job_id": job["id"], "job_uid": job["uid"], "status": lifecycle["core_id"],
+                       "close_outcome": lifecycle["close_outcome"],
+                       "closed_by": job["lifecycle_events"][-1]["actor_name"], "waiting_on": None})
+
+
+def job_set_waiting_on(job_id: int, waiting_on: str | None, ctx: Context | None = None) -> str:
+    """Set who an Active Job is waiting on as its assignee or configured assigning leader."""
+    actor = _assignment_actor(ctx)
+    if not actor:
+        return "Error: an authenticated Job assignee or assigning leader is required."
+    if jobs is None:
+        return "Error: the Job store is unavailable."
+    try:
+        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor, config=config or {})
     except ValueError as exc:
         return f"Error: {exc}"
     except OSError:
@@ -1237,7 +1265,7 @@ def job_set_waiting_on(job_id: int, waiting_on: str | None, ctx: Context | None 
 _ALL_TOOLS = [
     chat_send, chat_read, chat_resync, chat_join, chat_who, chat_rules, chat_decision,
     chat_channels, chat_set_hat, chat_claim, chat_summary, chat_propose_job,
-    chat_decide_job_reopen, job_assign, job_accept, job_decline, job_set_waiting_on,
+    chat_decide_job_reopen, job_assign, job_accept, job_decline, job_set_waiting_on, job_close,
 ]
 
 

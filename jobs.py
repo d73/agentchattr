@@ -24,6 +24,7 @@ _PUBLIC_JOB_FIELDS = frozenset({
     "created_by", "assignee", "waiting_on", "anchor_msg_id", "source_msg_id", "messages",
     "created_at", "updated_at", "sort_order", "proposal_writer", "proposal_author",
     "proposal_author_identity", "lifecycle_events", "imported_lifecycle_events", "reopen_requests", "assignment",
+    "waiting_on_events",
 })
 
 
@@ -39,6 +40,29 @@ def normalize_waiting_on(value: str | None) -> str | None:
 
 class AssignmentConflict(ValueError):
     """The Job no longer allows the requested assignment decision."""
+
+
+def authorize_assigning_leader(job, actor, config):
+    """Require a locally allowlisted identity that assigned this Job."""
+    assignment = job.get("assignment")
+    if not assignment:
+        raise AssignmentConflict("Job was not assigned through job_assign; ask Derek to use the web UI.")
+    assigner = assignment["assigned_by"]
+    if actor["identity_id"] != assignment["assigned_by_identity_id"]:
+        if actor["name"] == assigner:
+            raise AssignmentConflict(f"Stale or re-registered assigning identity; ask {assigner} or Derek.")
+        raise AssignmentConflict(f"Only the leader who assigned this Job can do that; ask {assigner} or Derek.")
+    configured = config.get("job_leaders")
+    identities = configured.get("identity_ids") if isinstance(configured, dict) else None
+    if (not isinstance(identities, list) or not all(isinstance(identity, str) and identity for identity in identities)
+            or actor["identity_id"] not in identities):
+        raise AssignmentConflict("The assigning identity is not enabled in job_leaders.identity_ids; ask Derek.")
+
+
+def _waiting_on_history(job, waiting_on, actor, role, now):
+    entry = {"time": now, "actor_identity_id": actor["identity_id"], "actor_name": actor["name"],
+             "actor_role": role, "old": job.get("waiting_on"), "new": waiting_on}
+    return [*job.get("waiting_on_events", []), entry]
 
 
 class JobStore:
@@ -170,6 +194,8 @@ class JobStore:
         public["lifecycle"] = deepcopy(job["lifecycle"])
         if "lifecycle_events" in job:
             public["lifecycle_events"] = deepcopy(job["lifecycle_events"])
+        if "waiting_on_events" in job:
+            public["waiting_on_events"] = deepcopy(job["waiting_on_events"])
         if "reopen_requests" in job:
             public["reopen_requests"] = deepcopy(job["reopen_requests"])
         if "assignment" in job:
@@ -544,9 +570,58 @@ class JobStore:
         self._fire("update", result)
         return result
 
+    def close_assigned(self, job_id: int, *, channel: str, actor: dict, config: dict,
+                       expected_version: int, note: str | None = None) -> dict | None:
+        """Close one activation as its assigning leader and persist the audit and note together."""
+        if type(expected_version) is not int or expected_version < 0:
+            raise ValueError("expected_version must be a non-negative integer.")
+        if note is not None and (not isinstance(note, str) or len(note.strip()) > 500):
+            raise ValueError("Job close note must be at most 500 characters.")
+        note = (note or "").strip() or None
+        with self._lock:
+            job = self._assignment_job_locked(job_id, channel)
+            if job is None:
+                return None
+            authorize_assigning_leader(job, actor, config)
+            lifecycle = job["lifecycle"]
+            identity_id = actor["identity_id"]
+            operation_id = f"close:{job['uid']}:{expected_version}"
+            if lifecycle["core_id"] == CLOSED:
+                last_event = job["lifecycle_events"][-1] if job.get("lifecycle_events") else {}
+                if (last_event.get("operation_id") == operation_id and last_event.get("event") == "complete"
+                        and last_event.get("actor_kind") == "assigning_agent" and last_event.get("actor") == identity_id
+                        and last_event.get("before", {}).get("version") == expected_version):
+                    return self._snapshot(job)
+                raise AssignmentConflict("already closed")
+            if lifecycle["version"] != expected_version:
+                raise AssignmentConflict(f"Job changed since version {expected_version}; re-read it and call again")
+            if lifecycle["core_id"] != ACTIVE or job["assignment"].get("state") == "pending":
+                raise AssignmentConflict("Only Active Jobs without a pending assignment can be closed through MCP.")
+
+            updated = next_lifecycle(lifecycle, "complete", "assigning_agent")
+            now = time.time()
+            name = actor["name"]
+            text = f"Closed as completed by {name}."
+            if note:
+                text += f" {note}"
+            message = {"id": len(job["messages"]), "uid": f"close:{operation_id}", "sender": name,
+                       "sender_identity": identity_id, "text": text, "time": time.strftime("%H:%M:%S"),
+                       "timestamp": now, "attachments": []}
+            result = self._commit_lifecycle_locked(
+                job, updated, "complete", identity_id, "assigning_agent", operation_id, note,
+                actor_name=name, changes={
+                    "waiting_on": None,
+                    "waiting_on_events": _waiting_on_history(job, None, actor, "assigning_leader", now),
+                    "messages": [*job["messages"], message],
+                },
+            )
+        self._fire("update", result)
+        self._fire("message", {"job_id": job_id, "message": dict(message, job_id=job_id)})
+        return result
+
     def _commit_lifecycle_locked(self, job, updated, event, actor, actor_kind,
                                  operation_id, reason, approved_reopen=False, *, reopen_requests=None,
-                                 changes=None):
+                                 changes=None, actor_name=None):
         changes = dict(changes or {})
         status = LEGACY_STATUS[updated["core_id"]]
         if status != job["status"]:
@@ -555,6 +630,8 @@ class JobStore:
         record = {"operation_id": operation_id, "event": event, "actor": actor, "actor_kind": actor_kind,
                   "approved_reopen": approved_reopen,
                   "time": now, "reason": reason, "before": deepcopy(job["lifecycle"]), "after": deepcopy(updated)}
+        if actor_name is not None:
+            record["actor_name"] = actor_name
         if reopen_requests is not None:
             approval = reopen_requests[-1]
             record["reopen_approval"] = {key: deepcopy(approval[key])
@@ -683,23 +760,31 @@ class JobStore:
         self._fire("update", result)
         return result
 
-    def update_waiting_on(self, job_id: int, waiting_on: str | None, *, agent: dict | None = None) -> dict | None:
+    def update_waiting_on(self, job_id: int, waiting_on: str | None, *, agent: dict | None = None,
+                          config: dict | None = None) -> dict | None:
         waiting_on = normalize_waiting_on(waiting_on)
         with self._lock:
             job = next((item for item in self._jobs if item["id"] == job_id), None)
             if job is None:
                 return None
             if agent is not None:
+                if job["lifecycle"]["core_id"] != ACTIVE:
+                    raise AssignmentConflict("Only the assignee or assigning leader of an Active Job can set waiting_on.")
                 assignment = job.get("assignment") or {}
                 if assignment.get("state") == "accepted" and job["assignee"] == assignment.get("assignee_name"):
                     assigned = agent["identity_id"] == assignment["assignee_identity_id"]
                 else:
                     assigned = agent["name"] == job["assignee"]
-                if not assigned or job["lifecycle"]["core_id"] != ACTIVE:
-                    raise ValueError("Only the current assignee of an Active Job can set waiting_on through MCP.")
+                if not assigned:
+                    authorize_assigning_leader(job, agent, config or {})
             if job.get("waiting_on") == waiting_on:
                 return self._snapshot(job)
-            self._save_job_update_locked(job, {"waiting_on": waiting_on, "updated_at": time.time()})
+            now = time.time()
+            changes = {"waiting_on": waiting_on, "updated_at": now}
+            if agent is not None:
+                role = "assignee" if assigned else "assigning_leader"
+                changes["waiting_on_events"] = _waiting_on_history(job, waiting_on, agent, role, now)
+            self._save_job_update_locked(job, changes)
             result = self._snapshot(job)
         self._fire("update", result)
         return result
