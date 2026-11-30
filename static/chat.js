@@ -3097,6 +3097,7 @@ function setupKeyboardShortcuts() {
         const modalOpen = modal && !modal.classList.contains('hidden');
 
         if (e.key === 'Escape') {
+            if (e.defaultPrevented || e.isComposing || e.repeat || _helpOpen) return;
             const nameModal = document.getElementById('agent-name-modal');
             if (nameModal && !nameModal.classList.contains('hidden')) { _closeAgentNameModal(); return; }
             const convertModal = document.getElementById('convert-job-modal');
@@ -3104,6 +3105,7 @@ function setupKeyboardShortcuts() {
             const deleteJobModal = document.getElementById('delete-job-modal');
             if (deleteJobModal && !deleteJobModal.classList.contains('hidden')) { closeDeleteJobModal(); return; }
             if (modalOpen) { closeImageModal(); return; }
+            if (Jobs.handleEscape()) { e.preventDefault(); return; }
             if (replyingTo) { cancelReply(); }
         }
         if (modalOpen && e.key === 'ArrowLeft') { e.preventDefault(); modalPrev(e); }

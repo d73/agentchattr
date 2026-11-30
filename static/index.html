@@ -20,7 +20,7 @@
     </script>
     <link rel="stylesheet" href="/static/style.css?v=282">
     <link rel="stylesheet" href="/static/sessions.css?v=225">
-    <link rel="stylesheet" href="/static/jobs.css?v=238">
+    <link rel="stylesheet" href="/static/jobs.css?v=239">
     <link rel="icon" href="/static/favicon.ico">
 </head>
 <body>
@@ -149,11 +149,14 @@
                         <button type="button" class="side-panel-icon jobs-create-btn" onclick="showCreateJob()" title="Create Job" aria-label="Create Job"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
                         <button type="button" class="side-panel-icon side-panel-close" onclick="closeSidePanel('jobs')" title="Close Jobs" aria-label="Close Jobs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
                     </div>
-                    <div id="jobs-list"></div>
+                    <div id="jobs-list" tabindex="-1" role="region" aria-label="Job list"></div>
                 </div>
                 <div id="jobs-conversation-view" class="hidden">
                     <div class="side-panel-header">
-                        <button type="button" class="side-panel-icon" onclick="jobsBack()" title="Back to Jobs" aria-label="Back to Jobs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m0 0 6-6m-6 6 6 6"/></svg></button>
+                        <button type="button" class="side-panel-icon jobs-back-btn" onclick="jobsBack()" title="Back to Jobs (Esc)" aria-label="Back to Jobs" aria-keyshortcuts="Escape">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m0 0 6-6m-6 6 6 6"/></svg>
+                            <kbd aria-hidden="true">Esc</kbd>
+                        </button>
                         <span class="side-panel-title jobs-conv-title" id="jobs-conv-title" tabindex="-1"></span>
                         <button type="button" id="job-reopen-button" class="side-panel-icon" title="Request reopen" aria-label="Request reopen" aria-controls="job-reopen-form" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 3 7M3 5v6h6"/></svg></button>
                         <button type="button" class="side-panel-icon side-panel-close" onclick="closeSidePanel('jobs')" title="Close Jobs" aria-label="Close Jobs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
@@ -565,13 +568,13 @@
     <script src="/static/sessions.js?v=224"></script>
     <script src="/static/attachments.js?v=5"></script>
     <script src="/static/action-errors.js?v=1"></script>
-    <script src="/static/jobs.js?v=243"></script>
+    <script src="/static/jobs.js?v=244"></script>
     <script src="/static/channels.js?v=228"></script>
     <script src="/static/rules-panel.js?v=228"></script>
     <script src="/static/mention-alerts.js?v=3"></script>
     <script src="/static/channel-attention.js?v=1"></script>
     <script src="/static/horizontal-reorder.js?v=3"></script>
     <script src="/static/header-toolbar.js?v=1"></script>
-    <script src="/static/chat.js?v=306"></script>
+    <script src="/static/chat.js?v=307"></script>
 </body>
 </html>
