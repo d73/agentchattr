@@ -61,8 +61,8 @@
 # identity = "derek"
 
 # --- Optional delegates for Job reopen requests ---
-# Both exact registration identities are required. Update an identity only
-# after verifying the intended delegate's fresh registration.
+# Set both distinct chat IDs to enable delegates. Each delegate must have
+# Leader authority on their active registration. Leave unset for owner-only approvals.
 # [job_approvals]
-# claude_identity_id = ""
-# agy_identity_id = ""
+# claude_name = ""
+# agy_name = ""

@@ -783,6 +783,7 @@ agentchattr is designed for **localhost use only** and includes several protecti
 - **Origin checking** — the server rejects requests from origins that don't match `localhost` / `127.0.0.1`, preventing cross-origin and DNS rebinding attacks.
 - **No `shell=True`** — subprocess calls avoid shell injection by passing argument lists directly.
 - **Local browser approvals** — open AgentChattr at `localhost` and select a Job reopen choice. The audit records a local browser decision under the room username. To use a different audit name, set `[operator] identity` in `config.local.toml`.
+- **Optional reopen delegates** — set `claude_name` and `agy_name` in `[job_approvals]` in `config.local.toml` to two distinct chat IDs. Each delegate must authenticate with an active registration that has Leader authority. Delegates can vote after the reopen deadline. Leave the names unset for owner-only approvals. The obsolete `claude_identity_id` and `agy_identity_id` keys are ignored and produce a startup warning.
 - **Network binding warning** — if the server is configured to bind to a non-localhost address, it refuses to start unless you explicitly pass `--allow-network`.
 
 The session token is displayed in the terminal on startup and is only accessible to processes on the same machine.
