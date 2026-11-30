@@ -182,10 +182,17 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
                               instructions="Complete the fixture.")
         job_id = invitation["job_id"]
         self.job("job_accept", worker, job_id=job_id, assignment_id=invitation["assignment_id"])
+        retired = self.register("retired-leader")
+        self.post(f"/api/deregister/{retired['name']}", agent=retired)
         self.stop_server(server)
-        self.start_assignment_server(leader_ids=[leader["identity_id"]])
+        self.start_assignment_server(leader_ids=[leader["identity_id"], retired["identity_id"]])
+        log = (self.temp / f"{self.data.name}.log").read_text(encoding="utf-8")
+        self.assertIn(f"Job leader approvals awaiting verified reconnect: {[leader['identity_id']]!r}", log)
+        self.assertIn(f"Job leader approvals missing from the registry: {[retired['identity_id']]!r}", log)
+        self.assertNotIn(leader["token"], log)
+        self.assertNotIn(retired["token"], log)
 
-        header = self.job("chat_read", leader, job_id=job_id)[0]
+        header = self.job("chat_read", worker, job_id=job_id)[0]
         route = f"/api/jobs/{job_id}"
         self.assertEqual(self.job("job_set_waiting_on", leader, job_id=job_id, waiting_on="Derek")["waiting_on"],
                          "Derek")

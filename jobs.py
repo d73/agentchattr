@@ -43,8 +43,20 @@ class AssignmentConflict(ValueError):
     """The Job no longer allows the requested assignment decision."""
 
 
-def authorize_assigning_leader(job, actor, config):
-    """Require a locally allowlisted identity that assigned this Job."""
+def job_leader_approval_status(config, registry) -> tuple[set[str], set[str], set[str]]:
+    """Return effective approvals, approvals awaiting authentication, and missing approvals."""
+    configured = config.get("job_leaders")
+    identities = configured.get("identity_ids") if isinstance(configured, dict) else None
+    if (not isinstance(identities, list) or not identities
+            or not all(isinstance(identity, str) and identity for identity in identities)):
+        return set(), set(), set()
+    approved = set(identities)
+    active, known = registry.get_identity_snapshot()
+    return approved & active, approved & (known - active), approved - known
+
+
+def authorize_assigning_leader(job, actor, effective_leader_ids):
+    """Require an effective Job leader identity that assigned this Job."""
     assignment = job.get("assignment")
     if not assignment:
         raise AssignmentConflict("Job was not assigned through job_assign; ask Derek to use the web UI.")
@@ -53,11 +65,8 @@ def authorize_assigning_leader(job, actor, config):
         if actor["name"] == assigner:
             raise AssignmentConflict(f"Stale or re-registered assigning identity; ask {assigner} or Derek.")
         raise AssignmentConflict(f"Only the leader who assigned this Job can do that; ask {assigner} or Derek.")
-    configured = config.get("job_leaders")
-    identities = configured.get("identity_ids") if isinstance(configured, dict) else None
-    if (not isinstance(identities, list) or not all(isinstance(identity, str) and identity for identity in identities)
-            or actor["identity_id"] not in identities):
-        raise AssignmentConflict("The assigning identity is not enabled in job_leaders.identity_ids; ask Derek.")
+    if actor["identity_id"] not in effective_leader_ids:
+        raise AssignmentConflict("An active registration enabled in job_leaders.identity_ids is required; ask Derek.")
 
 
 def _waiting_on_history(job, waiting_on, actor, role, now):
@@ -602,7 +611,7 @@ class JobStore:
         self._fire("update", result)
         return result
 
-    def close_assigned(self, job_id: int, *, channel: str, actor: dict, config: dict,
+    def close_assigned(self, job_id: int, *, channel: str, actor: dict, effective_leader_ids: set[str],
                        expected_version: int, note: str | None = None) -> dict | None:
         """Close one activation as its assigning leader and persist the audit and note together."""
         if type(expected_version) is not int or expected_version < 0:
@@ -614,7 +623,7 @@ class JobStore:
             job = self._assignment_job_locked(job_id, channel)
             if job is None:
                 return None
-            authorize_assigning_leader(job, actor, config)
+            authorize_assigning_leader(job, actor, effective_leader_ids)
             lifecycle = job["lifecycle"]
             identity_id = actor["identity_id"]
             operation_id = f"close:{job['uid']}:{expected_version}"
@@ -793,7 +802,7 @@ class JobStore:
         return result
 
     def update_waiting_on(self, job_id: int, waiting_on: str | None, *, agent: dict | None = None,
-                          config: dict | None = None) -> dict | None:
+                          effective_leader_ids: set[str] | None = None) -> dict | None:
         waiting_on = normalize_waiting_on(waiting_on)
         with self._lock:
             job = next((item for item in self._jobs if item["id"] == job_id), None)
@@ -808,7 +817,7 @@ class JobStore:
                 else:
                     assigned = agent["name"] == job["assignee"]
                 if not assigned:
-                    authorize_assigning_leader(job, agent, config or {})
+                    authorize_assigning_leader(job, agent, effective_leader_ids or ())
             if job.get("waiting_on") == waiting_on:
                 return self._snapshot(job)
             now = time.time()

@@ -64,6 +64,7 @@
 # agy_identity_id = ""
 
 # --- Optional assigning leaders for MCP Job close and Waiting on ---
-# Use exact active registration identity IDs. An empty list grants no leader access.
+# Enter exact verified registration identity IDs. An approval takes effect only
+# while that registration is active. An empty list grants no leader access.
 # [job_leaders]
 # identity_ids = []
