@@ -1258,7 +1258,7 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
             ${attHtml}
         `;
     }
-    window.MentionAlerts?.decorate(div, div.querySelector('.job-msg-header'), msg);
+    window.MentionAlerts?.decorate(div, msg);
     container.appendChild(div);
 }
 

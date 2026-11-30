@@ -4,47 +4,31 @@
     const key = 'agentchattr-mention-alerts';
     const candidates = new WeakMap();
     const candidateSelector = '.chat-bubble, .job-msg';
-    const label = 'Directly mentions you';
     let mode = 'off';
     try {
         const saved = localStorage.getItem(key);
         if (['browser', 'sound', 'highlight'].includes(saved)) mode = 'highlight';
     } catch (_) { /* private storage */ }
 
-    function classify(bubble, candidate) {
-        const { header, message } = candidate;
+    function classify(bubble, message) {
         const name = String(window.username || '').toLowerCase();
         const direct = name !== 'all' && message.sender.toLowerCase() !== name
             && window.mentionsUser(message.text);
         bubble.classList.toggle('direct-mention', direct);
-        if (direct && !candidate.badge) {
-            const badge = document.createElement('span');
-            badge.className = 'direct-mention-badge';
-            badge.textContent = '@';
-            badge.title = label;
-            badge.setAttribute('role', 'img');
-            badge.setAttribute('aria-label', label);
-            header.appendChild(badge);
-            candidate.badge = badge;
-        } else if (!direct && candidate.badge) {
-            candidate.badge.remove();
-            candidate.badge = null;
-        }
     }
 
-    function decorate(bubble, header, message) {
-        if (!bubble || !header || typeof message.sender !== 'string' || !message.sender
+    function decorate(bubble, message) {
+        if (!bubble || typeof message.sender !== 'string' || !message.sender
             || message.sender.toLowerCase() === 'system' || message.sender_kind === 'system'
             || !['chat', 'decision', 'suggestion'].includes(message.type || 'chat')) return;
-        const candidate = { header, message, badge: null };
-        candidates.set(bubble, candidate);
-        classify(bubble, candidate);
+        candidates.set(bubble, message);
+        classify(bubble, message);
     }
 
     function usernameChanged() {
         document.querySelectorAll(candidateSelector).forEach(bubble => {
-            const candidate = candidates.get(bubble);
-            if (candidate) classify(bubble, candidate);
+            const message = candidates.get(bubble);
+            if (message) classify(bubble, message);
         });
     }
 
