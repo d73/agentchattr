@@ -648,12 +648,15 @@ def configure(cfg: dict, session_token: str = ""):
 
     # Router starts with base agent names (backward compat for direct MCP users),
     # registry.on_change updates it dynamically when instances register/deregister
+    from mcp_bridge import get_all_roles
+
     agent_names = list(cfg.get("agents", {}).keys())
     router = Router(
         agent_names=agent_names,
         default_mention=cfg.get("routing", {}).get("default", "none"),
         max_hops=max_hops,
         online_checker=lambda: set(registry.get_active_names()) if registry else set(),
+        roles_checker=get_all_roles,
     )
     agents = AgentTrigger(registry, data_dir=data_dir)
 

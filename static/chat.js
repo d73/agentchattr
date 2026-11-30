@@ -1886,9 +1886,10 @@ function syncPillRows() {
     const entries = orderedAgentEntries();
     const focused = document.activeElement;
     const mentions = document.getElementById('mention-toggles');
-    const mentionPills = new Map([...mentions.children].map(pill => [pill.dataset.agent, pill]));
+    const individualPills = [...mentions.querySelectorAll('.mention-toggle')];
+    const mentionPills = new Map(individualPills.map(pill => [pill.dataset.agent, pill]));
     reorderPillRow(mentions, entries.map(([name]) => mentionPills.get(name)).filter(Boolean),
-        mentions.firstElementChild?.id === 'mention-all-toggle' ? mentions.firstElementChild.nextElementSibling : mentions.firstElementChild);
+        individualPills[0] || null);
 
     const status = document.getElementById('agent-status');
     const positions = new Map(canonicalPillOrder().map((key, index) => [key, index]));
@@ -2517,6 +2518,7 @@ const _ROLE_EMOJI = {
 
 function updateStatus(data) {
     if (window.ChannelAttention) window.ChannelAttention.noteStatus(data);
+    updateMentionRoles(data);
     for (const [name, info] of Object.entries(data)) {
         if (name === 'paused') continue;
         const pill = document.getElementById(`status-${name}`);
@@ -4087,6 +4089,9 @@ function renderTodosPanel() {
 
 // --- Mention toggles ---
 
+let mentionRoles = {};
+const roleMentionGroups = new Map();
+
 // Called by switchChannel (channels.js) so the sticky @-tag toggles are
 // remembered per channel. Prevents carrying a tag (e.g. @codex from #bugfixing)
 // into a channel where you meant to tag someone else.
@@ -4110,14 +4115,76 @@ function availableMentionAgents() {
         .map(([name]) => name);
 }
 
-// The @all button is active only when every available agent is toggled on.
 function syncMentionAllToggle() {
     const btn = document.getElementById('mention-all-toggle');
-    if (!btn) return;
-    const agents = availableMentionAgents();
-    const allOn = agents.length > 0 && agents.every(name => activeMentions.has(name));
+    if (btn) syncMentionGroup(btn, availableMentionAgents());
+    for (const button of document.querySelectorAll('.mention-role-toggle')) {
+        syncMentionGroup(button, roleMentionGroups.get(button.dataset.role).members);
+    }
+}
+
+function syncMentionGroup(btn, members) {
+    const allOn = members.length > 0 && members.every(name => activeMentions.has(name));
     btn.classList.toggle('active', allOn);
     btn.setAttribute('aria-pressed', allOn ? 'true' : 'false');
+}
+
+function makeMentionGroup(container, label, title, getMembers) {
+    // Group pills are shortcuts for individual toggles and never add a persistent @role token.
+    const button = document.createElement('button');
+    button.className = 'mention-all-toggle';
+    button.type = 'button';
+    button.textContent = label;
+    button.title = title;
+    button.onclick = () => {
+        const members = getMembers();
+        const allOn = members.every(name => activeMentions.has(name));
+        for (const name of members) {
+            if (allOn) activeMentions.delete(name);
+            else activeMentions.add(name);
+        }
+        for (const btn of container.querySelectorAll('.mention-toggle')) {
+            btn.classList.toggle('active', activeMentions.has(btn.dataset.agent));
+        }
+        persistMentions(activeChannel);
+        syncMentionAllToggle();
+        updateSchedulePopoverState();
+    };
+    return button;
+}
+
+function updateMentionRoles(status) {
+    const next = Object.fromEntries(Object.entries(status)
+        .filter(([, info]) => info?.mention_role?.[0])
+        .map(([name, info]) => [name, info.mention_role]));
+    if (JSON.stringify(next) === JSON.stringify(mentionRoles)) return;
+    mentionRoles = next;
+    buildRoleMentionToggles(document.getElementById('mention-toggles'));
+}
+
+function buildRoleMentionToggles(container) {
+    for (const button of container.querySelectorAll('.mention-role-toggle')) button.remove();
+    roleMentionGroups.clear();
+    for (const [name, cfg] of orderedAgentEntries()) {
+        const [alias, label] = mentionRoles[name] || [];
+        if (!alias || cfg.state === 'pending') continue;
+        if (!roleMentionGroups.has(alias)) roleMentionGroups.set(alias, { label, members: [] });
+        roleMentionGroups.get(alias).members.push(name);
+    }
+
+    const firstIndividual = container.querySelectorAll('.mention-toggle')[0] || null;
+    const aliases = [...roleMentionGroups.keys()];
+    const custom = aliases.filter(alias => alias !== 'leaders' && alias !== 'workers').sort();
+    for (const alias of ['leaders', 'workers', ...custom]) {
+        const group = roleMentionGroups.get(alias);
+        if (!group) continue;
+        const members = group.members.map(name => '@' + name).join(', ');
+        const button = makeMentionGroup(container, group.label, `${group.label}: ${members}`, () => group.members);
+        button.classList.add('mention-role-toggle');
+        button.dataset.role = alias;
+        syncMentionGroup(button, group.members);
+        container.insertBefore(button, firstIndividual);
+    }
 }
 
 function buildMentionToggles() {
@@ -4143,31 +4210,9 @@ function buildMentionToggles() {
         if (pruned) persistMentions();
     }
 
-    // @all: selects every available agent, or deselects them all if they are
-    // already all selected. It is a shortcut for the individual toggles, not a
-    // separate "@all" mention, so it deliberately lacks the .mention-toggle /
-    // data-agent pair that other code treats as an agent.
     if (availableMentionAgents().length > 0) {
-        const allBtn = document.createElement('button');
+        const allBtn = makeMentionGroup(container, '@all', 'Select or deselect all agents', availableMentionAgents);
         allBtn.id = 'mention-all-toggle';
-        allBtn.className = 'mention-all-toggle';
-        allBtn.type = 'button';
-        allBtn.textContent = '@all';
-        allBtn.title = 'Select or deselect all agents';
-        allBtn.onclick = () => {
-            const agents = availableMentionAgents();
-            const allOn = agents.every(name => activeMentions.has(name));
-            for (const name of agents) {
-                if (allOn) activeMentions.delete(name);
-                else activeMentions.add(name);
-            }
-            for (const btn of container.querySelectorAll('.mention-toggle')) {
-                btn.classList.toggle('active', activeMentions.has(btn.dataset.agent));
-            }
-            persistMentions(activeChannel);
-            syncMentionAllToggle();
-            updateSchedulePopoverState();
-        };
         container.appendChild(allBtn);
     }
 
@@ -4213,6 +4258,7 @@ function buildMentionToggles() {
         };
         container.appendChild(btn);
     }
+    buildRoleMentionToggles(container);
     syncMentionAllToggle();
 }
 
