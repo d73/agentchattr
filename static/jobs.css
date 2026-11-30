@@ -264,9 +264,9 @@
 .job-title {
     font-size: var(--sb-title-fs);
     color: var(--text);
-    white-space: normal;
-    overflow-wrap: break-word;
-    word-break: break-word;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     line-height: var(--sb-title-lh);
     min-width: 0;
     flex: 1;
@@ -275,7 +275,15 @@
 
 .job-title .job-id {
     color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
+}
+
+.job-title .job-channel {
+    color: var(--accent-ink);
+}
+
+.job-title .job-id,
+.job-title .job-channel {
+    font-family: ui-monospace, Consolas, monospace;
 }
 
 .job-msg-count {

@@ -783,7 +783,10 @@ function renderJobsList() {
                 ? `<span class="job-unread-dot" title="Unread messages">${unread > 99 ? '99+' : unread}</span>`
                 : '';
             const escape = window.escapeHtml;
-            const titleHtml = `<span class="job-title"><span class="job-id">${escape(String(a.id))}: </span>${escape(a.title)}</span>`;
+            const title = escape(a.title);
+            const channel = typeof a.channel === 'string' ? a.channel.trim() : '';
+            const channelHtml = channel ? ` <span class="job-channel">#${escape(channel)}</span>` : '';
+            const titleHtml = `<span class="job-title" title="${title.replaceAll('"', '&quot;')}"><span class="job-id">${escape(String(a.id))}</span>${channelHtml}: ${title}</span>`;
             if (pipelineMode) {
                 card.classList.add('job-pipeline-card');
                 card.classList.toggle('job-card-attention', attention);
