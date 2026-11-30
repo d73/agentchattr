@@ -35,6 +35,7 @@ from session_store import SessionStore, validate_session_template
 from session_engine import SessionEngine
 from plugin_host import ASSET_PREFIX
 from operator_auth import verify_operator
+from readiness import WEB_READY_PATH, is_loopback_request
 from orch_events import RESET_PATH, forwarded
 from orch_workflow import history as orch_history, history_context as orch_history_context
 from orch_workflow import history_event_context as orch_history_event_context
@@ -552,6 +553,9 @@ def _install_security_middleware(token: str, cfg: dict):
                     {"error": "forbidden: origin not allowed"},
                     status_code=403,
                 )
+
+            if request.method == "GET" and path == WEB_READY_PATH:
+                return await call_next(request)
 
             plugins = getattr(request.app.state, "plugins", None)
             if (request.method == "GET" and path == RESET_PATH
@@ -2251,6 +2255,21 @@ async def api_send(request: Request):
     msg = store.add(sender, text, channel=channel, sender_kind="agent",
                     sender_identity=inst["identity_id"], sender_base=inst["base"])
     return JSONResponse(msg)
+
+
+@app.get(WEB_READY_PATH)
+async def service_ready(request: Request):
+    if not is_loopback_request(request):
+        return JSONResponse({"error": "forbidden: loopback required"}, status_code=403)
+
+    readiness = getattr(request.app.state, "mcp_readiness", None)
+    pending = "registration" if registry is None or readiness is None else await readiness.pending_component()
+    result = {"service": "agentchattr", "ready": pending is None}
+    if pending is not None:
+        result["pending"] = pending
+    return JSONResponse(
+        result, status_code=200 if pending is None else 503, headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/status")

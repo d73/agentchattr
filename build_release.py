@@ -25,6 +25,7 @@ INCLUDE_FILES = [
     "mcp_bridge.py",
     "attachment_storage.py",
     "mcp_proxy.py",
+    "readiness.py",
     "registry.py",
     "router.py",
     "rules.py",

@@ -147,14 +147,18 @@ def main():
         app.state.plugins = plugins
 
     # Start MCP servers in background threads
+    from readiness import McpReadiness
+
     http_port = config.get("mcp", {}).get("http_port", 8200)
     sse_port = config.get("mcp", {}).get("sse_port", 8201)
     mcp_bridge.mcp_http.settings.port = http_port
     mcp_bridge.mcp_sse.settings.port = sse_port
 
+    readiness = McpReadiness(http_port, sse_port)
+    app.state.mcp_readiness = readiness
     plugin_tools = plugins.tools if plugins is not None else ()
-    threading.Thread(target=mcp_bridge.run_http_server, args=(plugin_tools,), daemon=True).start()
-    threading.Thread(target=mcp_bridge.run_sse_server, args=(plugin_tools,), daemon=True).start()
+    threading.Thread(target=mcp_bridge.run_http_server, args=(plugin_tools, readiness), daemon=True).start()
+    threading.Thread(target=mcp_bridge.run_sse_server, args=(plugin_tools, readiness), daemon=True).start()
     time.sleep(0.5)
     logging.getLogger(__name__).info("MCP streamable-http on port %d, SSE on port %d", http_port, sse_port)
 
