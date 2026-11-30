@@ -80,7 +80,8 @@ def check_highlights(page, url, screenshots):
 
     def open_job():
         jobs_toggle.click()
-        page.locator("#jobs-list").get_by_text(job["title"], exact=True).click()
+        card = page.locator(f'#jobs-list .job-card[data-id="{job["id"]}"]')
+        card.get_by_role("button", name=job["title"]).click()
 
     def storage():
         return page.evaluate("localStorage.getItem('agentchattr-mention-alerts')")
