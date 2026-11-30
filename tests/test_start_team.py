@@ -109,9 +109,25 @@ class TeamLauncherTests(unittest.TestCase):
         browser.assert_not_called()
 
     def test_inventory_failure_blocks_startup(self):
-        with patch.object(team.subprocess, "run", side_effect=subprocess.TimeoutExpired("cim", 20)):
+        with (
+            patch.object(team.subprocess, "run", side_effect=subprocess.TimeoutExpired("cim", 20)) as run,
+            patch.object(team, "server_session_token") as token,
+            patch.object(team.subprocess, "Popen") as popen,
+            patch.object(team.webbrowser, "open") as browser,
+        ):
             with self.assertRaisesRegex(RuntimeError, "refusing"):
-                team.process_inventory()
+                team.start_team("http://127.0.0.1:8300", {}, COMMANDS)
+        command = run.call_args.args[0]
+        self.assertEqual(command[:-1], ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"])
+        self.assertEqual(command[-1], "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | "
+                                      "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress")
+        self.assertEqual(run.call_args.kwargs, {
+            "capture_output": True, "text": True, "timeout": 20, "check": True,
+            "creationflags": subprocess.CREATE_NO_WINDOW,
+        })
+        token.assert_not_called()
+        popen.assert_not_called()
+        browser.assert_not_called()
 
     def test_single_process_inventory_is_normalized(self):
         with patch.object(team.subprocess, "run", return_value=Mock(stdout='{"Name":"agy.exe"}')):
@@ -119,13 +135,17 @@ class TeamLauncherTests(unittest.TestCase):
 
     def test_update_available_and_newer_installed_version(self):
         output = io.StringIO()
-        with patch.object(team.subprocess, "run", return_value=Mock(stdout="codex-cli 1.2.3")), \
+        with patch.object(team.subprocess, "run", return_value=Mock(stdout="codex-cli 1.2.3")) as run, \
              patch.object(team.platform, "machine", return_value="AMD64"), \
              patch.object(team, "read_json", side_effect=[{"tag_name": "rust-v1.3.0"}, {"tag_name": "v1.0.0"}]), \
              contextlib.redirect_stdout(output):
             team.check_updates(dict(list(COMMANDS.items())[:2]), {})
         self.assertIn("update available", output.getvalue())
         self.assertIn("up to date or newer", output.getvalue())
+        self.assertEqual(run.call_args.kwargs, {
+            "env": {}, "capture_output": True, "text": True, "timeout": 10, "check": True,
+            "creationflags": subprocess.CREATE_NO_WINDOW,
+        })
 
     def test_network_and_cli_failures_are_nonfatal(self):
         with patch.object(team.subprocess, "run", side_effect=[Mock(stdout="1.2.3"),
@@ -160,6 +180,9 @@ class TeamLauncherTests(unittest.TestCase):
         ):
             team.start_team("http://127.0.0.1:8300", {}, COMMANDS)
         popen.assert_called_once()
+        self.assertEqual(popen.call_args.kwargs, {
+            "cwd": team.ROOT, "env": {}, "creationflags": subprocess.CREATE_NEW_CONSOLE,
+        })
         self.assertEqual(status.call_count, 5)
         sleep.assert_called_once_with(1)
         browser.assert_called_once_with("http://127.0.0.1:8300")

@@ -20,6 +20,7 @@ import webbrowser
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from config_loader import load_config
+from subprocess_helpers import run_hidden
 
 AGENTS = ("codex", "claude", "antigravity")
 LABELS = {"codex": "Codex", "claude": "Claude", "antigravity": "Agy"}
@@ -50,9 +51,8 @@ def check_updates(commands, env):
     for name, command in commands.items():
         installed = "unknown"
         try:
-            result = subprocess.run([command, "--version"], env=env, capture_output=True,
-                                    text=True, timeout=10, check=True,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            result = run_hidden([command, "--version"], env=env, capture_output=True,
+                                text=True, timeout=10, check=True)
             current = version_number(result.stdout)
             installed = ".".join(map(str, current))
             url, key = sources[name]
@@ -69,9 +69,8 @@ def process_inventory():
     script = ("$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | "
               "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress")
     try:
-        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                                capture_output=True, text=True, timeout=20, check=True,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
+        result = run_hidden(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=20, check=True)
         processes = json.loads(result.stdout)
         if isinstance(processes, dict):
             processes = [processes]
