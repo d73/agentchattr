@@ -2,12 +2,13 @@
 
 import json
 import logging
+import os
 import re
+import sqlite3
 from atomic_io import atomic_write_text, write_backup_once
 import time
 import threading
 import uuid
-import zipfile
 from copy import deepcopy
 from itertools import chain
 from pathlib import Path
@@ -17,7 +18,11 @@ from attachment_storage import upload_references
 from job_lifecycle import ACTIVE, AGENT_CLOSE_KINDS, CLOSED, LEGACY_STATUS, TODO, core_status
 from job_lifecycle import new_lifecycle, next_lifecycle, read_lifecycle, validate_lifecycle
 from job_reopen import ReopenConflict, create_request, record_decision
-from rotation import DAY, archive_records, archived_attachment_messages, archived_id, recover_rotation
+from rotation import (
+    ARCHIVE_READ_ERRORS, DAY, JOB_ARCHIVE_NAME, archive_entries, archive_records,
+    archived_attachment_messages, archived_id, check_archive_unchanged, eligible_job_archives,
+    job_expiry_journal, open_regular_file, recover_rotation, regular_file, rotation_pending,
+)
 
 if TYPE_CHECKING:
     from store import MessageStore
@@ -214,6 +219,61 @@ class JobStore:
             )
             self._jobs = live
             return result
+
+    def expire_archives(self, now):
+        with self._lock:
+            directory = self._path.parent / "archive"
+            if rotation_pending(self._path):
+                log.warning("Deferred Job ZIP expiry while a rotation transaction is pending")
+                return
+            for journal in archive_entries(directory):
+                if journal.name.startswith(".") and journal.name.endswith(".expiry.json"):
+                    name = journal.name[1:-len(".expiry.json")]
+                    if JOB_ARCHIVE_NAME.fullmatch(name) and not os.path.lexists(directory / name):
+                        self._finish_archive_expiry(journal, name, retry=True)
+            for archive, info, ids, paths in eligible_job_archives(directory, now):
+                journal = job_expiry_journal(archive)
+                try:
+                    if paths and self._message_store is not None:
+                        if os.path.lexists(journal):
+                            regular_file(journal)
+                        atomic_write_text(journal, json.dumps({
+                            "ids": ids, "paths": paths,
+                            "upload_root": str(self._message_store.upload_dir.resolve()),
+                        }))
+                    check_archive_unchanged(archive, info)
+                    archive.unlink()
+                except ARCHIVE_READ_ERRORS:
+                    log.warning("Could not expire Job ZIP %s", archive.name)
+                    continue
+                removed = 0
+                if paths and self._message_store is not None:
+                    removed = self._finish_archive_expiry(journal, archive.name)
+                log.warning("Expired Job ZIP %s (Job IDs %s, %d uploads removed)", archive.name, ids, removed)
+
+    def _finish_archive_expiry(self, journal, archive_name, *, retry=False):
+        """Retry cleanup only after the ZIP is gone, using current references."""
+        removed = 0
+        try:
+            with open_regular_file(journal, regular_file(journal)) as stream:
+                pending = json.load(stream)
+            ids, paths = pending["ids"], pending["paths"]
+            if (not isinstance(ids, list) or not ids or any(type(job_id) is not int or job_id < 1 for job_id in ids)
+                    or not isinstance(paths, list) or not paths
+                    or not all(isinstance(path, str) for path in paths)):
+                raise ValueError("Invalid Job ZIP expiry journal")
+            if (self._message_store is None
+                    or str(self._message_store.upload_dir.resolve()) != pending["upload_root"]):
+                raise ValueError("Upload directory changed since archive expiry")
+            removed, complete = self._remove_upload_paths_locked(paths, strict=True)
+            if complete:
+                journal.unlink()
+            if retry and removed:
+                log.warning("Cleaned uploads for expired Job ZIP %s (Job IDs %s, %d uploads removed)",
+                            archive_name, ids, removed)
+        except (*ARCHIVE_READ_ERRORS, sqlite3.Error):
+            log.warning("Deferred attachment cleanup for expired Job ZIP %s", archive_name)
+        return removed
 
     @staticmethod
     def _last_update(job):
@@ -1004,17 +1064,19 @@ class JobStore:
 
     def _remove_unreferenced_uploads_locked(self, removed_messages):
         """Collect uploads after persisting deletion, with Jobs locked before chat."""
-        removed_paths = dict.fromkeys(upload_references(removed_messages))
+        self._remove_upload_paths_locked(dict.fromkeys(upload_references(removed_messages)))
+
+    def _remove_upload_paths_locked(self, removed_paths, *, strict=False):
         if not removed_paths or self._message_store is None:
-            return
+            return 0, not removed_paths
 
         try:
             root = self._message_store.upload_dir.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             log.warning("Could not resolve upload directory for Job attachment cleanup: %s", exc)
-            return
+            return 0, False
 
-        def resolve_upload(relative_path):
+        def resolve_upload(relative_path, *, reference=False):
             relative = Path(relative_path)
             if relative.anchor or ":" in relative_path:
                 return None
@@ -1024,7 +1086,8 @@ class JobStore:
                 if resolved != root and resolved.is_relative_to(root):
                     return candidate, resolved
             except (OSError, RuntimeError, ValueError):
-                pass
+                if strict and reference:
+                    raise
             return None
 
         candidates = {}
@@ -1036,28 +1099,37 @@ class JobStore:
                 candidate, resolved = upload
                 candidates[candidate] = resolved
         if not candidates:
-            return
+            return 0, True
 
         job_messages = (msg for job in self._jobs for msg in job.get("messages", ()))
+        removed, complete = 0, True
         with self._message_store.locked_attachment_messages() as chat_messages:
             archived_jobs = archived_attachment_messages(self._path.parent / "archive", "jobs")
             archived_chat = self._message_store.archived_attachment_messages()
             try:
                 messages = chain(job_messages, chat_messages, archived_jobs, archived_chat)
                 referenced = {
-                    upload[1] for path in set(upload_references(messages))
-                    if (upload := resolve_upload(path)) is not None
+                    upload[1] for path in set(upload_references(messages, strict=strict))
+                    if (upload := resolve_upload(path, reference=True)) is not None
                 }
-            except (AttributeError, EOFError, OSError, KeyError, RuntimeError, TypeError, ValueError,
-                    zipfile.BadZipFile) as exc:
-                log.warning("Retained Job uploads because archive references could not be checked: %s", exc)
-                return
+            except ARCHIVE_READ_ERRORS as exc:
+                log.warning("Retained Job uploads because references could not be checked (%s)", type(exc).__name__)
+                return 0, False
             for candidate, resolved in candidates.items():
                 if resolved not in referenced:
                     try:
-                        candidate.unlink(missing_ok=True)
-                    except OSError as exc:
-                        log.warning("Could not delete Job attachment %s: %s", candidate.name, exc.strerror or type(exc).__name__)
+                        if strict:
+                            if candidate != resolved:
+                                raise ValueError("Linked or noncanonical upload path")
+                            regular_file(candidate)
+                        candidate.unlink()
+                        removed += 1
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError) as exc:
+                        complete = False
+                        log.warning("Could not delete Job attachment %s (%s)", candidate.name, type(exc).__name__)
+        return removed, complete
 
     def delete_message(self, job_id: int, msg_id: int) -> dict | None:
         """Soft-delete a message from a job conversation by message id."""

@@ -1,17 +1,22 @@
 """Verified operational archives and periodic store maintenance."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import lzma
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import threading
 import time
 from uuid import uuid4
 import zipfile
+import zlib
 
 from atomic_io import atomic_write_text
 
@@ -24,6 +29,10 @@ PLUGIN_OUTPUT = "plugins.log"
 SERVER_LOGS = (*SERVER_OUTPUT, TEAM_OUTPUT, PLUGIN_OUTPUT)
 log_write_lock = threading.RLock()
 history_maintenance_lock = threading.Lock()
+JOB_ARCHIVE_NAME = re.compile(r"jobs-[0-9]{8}-[0-9]{8}-[0-9]{6,}\.zip")
+JOB_ARCHIVE_RETENTION_DAYS = 30
+ARCHIVE_READ_ERRORS = (AttributeError, EOFError, OSError, KeyError, RuntimeError,
+                       TypeError, ValueError, zipfile.BadZipFile, zlib.error, lzma.LZMAError)
 
 
 @dataclass(frozen=True)
@@ -31,6 +40,7 @@ class RotationLimits:
     max_bytes: int = 10 * 1024 * 1024
     max_days: int = 7
     server_retention_days: int = 30
+    job_zip_retention_days: int = 0
 
     @classmethod
     def from_config(cls, config):
@@ -44,7 +54,10 @@ class RotationLimits:
             if type(value) is not int or value < 1:
                 raise ValueError(f"rotation.{key} must be a positive integer")
             values[key] = value
-        return cls(**values)
+        retention = section.get("job_zip_retention_days", defaults.job_zip_retention_days)
+        if type(retention) is not int or retention not in (0, JOB_ARCHIVE_RETENTION_DAYS):
+            raise ValueError("rotation.job_zip_retention_days must be 0 (Off) or 30")
+        return cls(**values, job_zip_retention_days=retention)
 
 
 def _utc(epoch, fmt):
@@ -84,6 +97,10 @@ def _write_chunks(stream, chunks):
 
 def _pending_path(source):
     return source.with_name(f".{source.name}.rotation")
+
+
+def rotation_pending(source):
+    return os.path.lexists(_pending_path(source))
 
 
 def recover_rotation(source, directory, *, allow_live_changes=True):
@@ -139,20 +156,28 @@ def _publish(source, destination, member, write_payload, metadata, live_digest, 
 
 def archive_records(source, kind, timestamps, record_ids, chunks, live_lines, commit, now):
     directory = source.parent / "archive"
+    _check_archive_directory(directory)
     first = _utc(min(timestamps, default=now), "%Y%m%d")
     last = _utc(max(timestamps, default=now), "%Y%m%d")
     stem = f"{kind}-{first}-{last}"
     sequence = 1
-    while (destination := directory / f"{stem}-{sequence:06d}.zip").exists():
+    while True:
+        destination = directory / f"{stem}-{sequence:06d}.zip"
+        if not os.path.lexists(destination) and (
+            kind != "jobs" or not os.path.lexists(job_expiry_journal(destination))
+        ):
+            break
         sequence += 1
     member = "messages.jsonl" if kind == "messages" else "jobs.json"
     digest = hashlib.sha256()
     for line in live_lines():
         digest.update(line.encode("utf-8"))
+    metadata = {"kind": kind, "records": len(record_ids), "ids": sorted(set(record_ids))}
+    if kind == "jobs":
+        metadata["rotated_at"] = now
     return _publish(
         source, destination, member, lambda stream: _write_chunks(stream, chunks()),
-        {"kind": kind, "records": len(record_ids), "ids": sorted(set(record_ids))},
-        digest.hexdigest(), commit,
+        metadata, digest.hexdigest(), commit,
     )
 
 
@@ -176,13 +201,135 @@ def missing_record(store, kind, record_id, fallback=None):
     return fallback or f"{kind} #{record_id} not found."
 
 
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def regular_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or _is_link(info):
+        raise ValueError(f"Expected a regular file: {path}")
+    return info
+
+
+def _check_archive_directory(directory):
+    directory = directory.absolute()
+    try:
+        for parent in (*reversed(directory.parents), directory):
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+                raise ValueError(f"Unsafe rotation archive directory: {parent}")
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def archive_entries(directory):
+    """List entries without traversing linked directories, or raise if uncertain."""
+    return sorted(directory.iterdir()) if _check_archive_directory(directory) else []
+
+
+def _archive_stat_signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def check_archive_unchanged(path, original):
+    if _archive_stat_signature(regular_file(path)) != _archive_stat_signature(original):
+        raise ValueError(f"Rotation archive changed during expiry: {path}")
+
+
+@contextmanager
+def open_regular_file(path, original):
+    with open(path, "rb", opener=lambda name, flags: os.open(
+        name, flags | getattr(os, "O_NOFOLLOW", 0)
+    )) as stream:
+        if _archive_stat_signature(os.fstat(stream.fileno())) != _archive_stat_signature(original):
+            raise ValueError(f"Rotation file changed before opening: {path}")
+        yield stream
+
+
+def job_expiry_journal(path):
+    return path.with_name(f".{path.name}.expiry.json")
+
+
+def eligible_job_archives(directory, now):
+    """Yield verified archive paths, stat snapshots, IDs, and upload references."""
+    from attachment_storage import upload_references
+
+    cutoff = now - JOB_ARCHIVE_RETENTION_DAYS * DAY
+    for path in archive_entries(directory):
+        if not JOB_ARCHIVE_NAME.fullmatch(path.name):
+            continue
+        try:
+            info = regular_file(path)
+            if info.st_nlink != 1:
+                raise ValueError("Archive has multiple hard links")
+            with open_regular_file(path, info) as stream:
+                with zipfile.ZipFile(stream) as archive:
+                    member = "jobs.json"
+                    if archive.namelist() != [member, "manifest.json"]:
+                        raise ValueError("Unexpected Job ZIP members")
+                    manifest = json.loads(archive.read("manifest.json"))
+                    if (manifest["product"] != "agentchattr" or manifest["kind"] != "jobs"
+                            or type(manifest["rotation_version"]) is not int
+                            or manifest["rotation_version"] != 1 or manifest["member"] != member):
+                        raise ValueError("Unexpected rotation archive format")
+                    if "rotated_at" not in manifest:
+                        continue
+                    created_at = manifest["rotated_at"]
+                    if type(created_at) not in (int, float) or not 0 < created_at < 253402300800:
+                        raise ValueError("Invalid archive creation time")
+                    if created_at > cutoff:
+                        continue
+                    payload = archive.read(member)
+                    if hashlib.sha256(payload).hexdigest() != manifest["sha256"]:
+                        raise ValueError("Job archive checksum mismatch")
+                    ids, messages = _verified_job_records(manifest, json.loads(payload))
+                    paths = sorted(set(upload_references(messages, strict=True)))
+            check_archive_unchanged(path, info)
+        except ARCHIVE_READ_ERRORS:
+            log.warning("Retained unreadable, malformed or unsafe Job ZIP %s", path.name)
+            continue
+        yield path, info, ids, paths
+
+
+def _verified_job_records(manifest, records):
+    from job_lifecycle import CLOSED, validate_lifecycle
+
+    ids, uids, messages = [], set(), []
+    if not isinstance(records, list) or not records:
+        raise ValueError("Expected a nonempty list of Job records")
+    for job in records:
+        job_id, uid = job["id"], job["uid"]
+        lifecycle, thread = job["lifecycle"], job["messages"]
+        validate_lifecycle(lifecycle)
+        if (type(job_id) is not int or job_id < 1 or not isinstance(uid, str) or not uid
+                or uid in uids or lifecycle["core_id"] != CLOSED or not isinstance(thread, list)
+                or not all(isinstance(message, dict) for message in thread)):
+            raise ValueError("Invalid archived Job record")
+        ids.append(job_id)
+        uids.add(uid)
+        messages.extend(thread)
+    expected = manifest["ids"]
+    if (type(manifest["records"]) is not int or manifest["records"] != len(ids)
+            or len(set(ids)) != len(ids) or not isinstance(expected, list)
+            or any(type(job_id) is not int for job_id in expected) or sorted(ids) != expected):
+        raise ValueError("Job archive identities do not match manifest")
+    return expected, messages
+
+
 def archived_attachment_messages(directory, kind):
     """Read archived references, raising on corruption so cleanup retains uploads."""
     member = "messages.jsonl" if kind == "messages" else "jobs.json"
-    for path in directory.glob(f"{kind}-*.zip"):
-        with zipfile.ZipFile(path) as archive:
+    for path in archive_entries(directory):
+        if not path.name.lower().startswith(f"{kind}-") or path.suffix.lower() != ".zip":
+            continue
+        with open_regular_file(path, regular_file(path)) as source, zipfile.ZipFile(source) as archive:
             manifest = json.loads(archive.read("manifest.json"))
-            if manifest["kind"] != kind or manifest["member"] != member:
+            if (manifest["kind"] != kind or manifest["member"] != member
+                    or archive.namelist() != [member, "manifest.json"]):
                 raise ValueError(f"Unexpected archived attachment source: {path}")
             with archive.open(member) as stream:
                 if _digest(stream) != manifest["sha256"]:
@@ -190,10 +337,19 @@ def archived_attachment_messages(directory, kind):
             with archive.open(member) as stream:
                 if kind == "messages":
                     for line in stream:
-                        yield json.loads(line)
+                        message = json.loads(line)
+                        if not isinstance(message, dict):
+                            raise ValueError(f"Invalid archived chat record: {path}")
+                        yield message
                 else:
-                    for job in json.load(stream):
-                        yield from job["messages"]
+                    jobs = json.load(stream)
+                    if not isinstance(jobs, list):
+                        raise ValueError(f"Invalid archived Job list: {path}")
+                    for job in jobs:
+                        thread = job["messages"]
+                        if not isinstance(thread, list) or not all(isinstance(msg, dict) for msg in thread):
+                            raise ValueError(f"Invalid archived Job thread: {path}")
+                        yield from thread
 
 
 def _windows_log_available(path):
@@ -318,5 +474,10 @@ def maintain(data_dir, messages, jobs, limits, *, legacy_team_log=None):
                     store.rotate(limits, now)
                 except (OSError, ValueError, zipfile.BadZipFile):
                     log.exception("Could not rotate %s", type(store).__name__)
+            if limits.job_zip_retention_days:
+                try:
+                    jobs.expire_archives(now)
+                except ARCHIVE_READ_ERRORS:
+                    log.exception("Could not expire closed Job ZIPs")
         finally:
             history_maintenance_lock.release()

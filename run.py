@@ -59,6 +59,8 @@ def _parse_args():
                         help=argparse.SUPPRESS)
     parser.add_argument("--startup-error-log", help=argparse.SUPPRESS)
     parser.add_argument("--print-launch-config", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--preview-job-zip-expiry", action="store_true",
+                        help="Count closed Job ZIPs eligible for expiry without starting the server.")
     return parser.parse_args()
 
 
@@ -95,7 +97,21 @@ def main():
     args = _parse_args()
     apply_cli_overrides()
     config = load_config(ROOT)
-    data_dir = Path(config.get("server", {}).get("data_dir", "./data")).resolve()
+    configured_data_dir = Path(config.get("server", {}).get("data_dir", "./data"))
+    if args.preview_job_zip_expiry:
+        from rotation import JOB_ARCHIVE_RETENTION_DAYS, RotationLimits, eligible_job_archives, rotation_pending
+
+        limits = RotationLimits.from_config(config)
+        directory = configured_data_dir.absolute() / "archive"
+        if rotation_pending(directory.parent / "jobs.json"):
+            raise RuntimeError("Job ZIP preview is unavailable while a rotation transaction is pending.")
+        now = time.time()
+        count = sum(1 for _ in eligible_job_archives(directory, now))
+        setting = "30 days" if limits.job_zip_retention_days else "Off"
+        print(f"Closed Job ZIP retention is {setting}.")
+        print(f"Eligible at {JOB_ARCHIVE_RETENTION_DAYS} days: {count} ({directory})")
+        return
+    data_dir = configured_data_dir.resolve()
     if args.print_launch_config:
         import json
 

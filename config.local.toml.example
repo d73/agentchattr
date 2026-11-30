@@ -11,6 +11,10 @@
 #   4. Start the wrapper: python wrapper_api.py NAME
 #      (or use: windows/start_api_agent.bat NAME)
 
+# Closed Job ZIP retention is Off by default. Run python run.py --preview-job-zip-expiry before enabling.
+# [rotation]
+# job_zip_retention_days = 30
+
 # --- Example: Qwen via llama-server ---
 # [agents.qwen]
 # type = "api"                              # required — marks this as an API agent
