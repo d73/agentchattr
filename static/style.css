@@ -2197,6 +2197,16 @@ body.channels-in-sidebar #channel-bar {
     margin-bottom: 2px;
 }
 
+.rules-group-header {
+    display: block;
+    width: 100%;
+    font-family: inherit;
+    text-align: left;
+    background: transparent;
+    border-top: 0;
+    border-inline: 0;
+}
+
 .rules-group-header.draft,
 .jobs-group-header.open {
     color: var(--text-dim);
@@ -2231,24 +2241,30 @@ body.channels-in-sidebar #channel-bar {
     border-bottom-color: var(--danger-soft);
 }
 
-/* Collapsible group behavior (rules: .archived, jobs: .collapsible) */
-.rules-group-header.archived,
+/* Collapsible group behavior */
+.rules-group-header,
 .jobs-group-header.collapsible {
     cursor: pointer;
     user-select: none;
     transition: color var(--sb-motion-fast);
 }
 
-.rules-group-header.archived:hover,
+.rules-group-header:hover,
 .jobs-group-header.collapsible:hover { color: var(--text); }
 
-.rules-group-header.archived::before,
+.rules-group-header::before {
+    content: '▾' / '';
+    font-size: var(--fs-2xs);
+}
+
+.rules-group-header:not(.active)::before { margin-inline-end: 4px; }
+.rules-group-header.collapsed::before { content: '▸' / ''; }
+
 .jobs-group-header.collapsible::before {
     content: '▾ ';
     font-size: var(--fs-2xs);
 }
 
-.rules-group-header.archived.collapsed::before,
 .jobs-group-header.collapsed::before {
     content: '▸ ';
 }

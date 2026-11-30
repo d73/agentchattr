@@ -48,7 +48,7 @@ function setupRuleForm() {
 // State (local to rules-panel)
 // ---------------------------------------------------------------------------
 
-let _rulesArchivedExpanded = false;
+let _expandedRulesGroupKey = null;
 let _draggedRuleId = null;
 let _seenRuleIds = new Set();
 let _ruleRosterRoles = new Map();
@@ -110,6 +110,7 @@ function toggleRulesPanel() {
         return;
     }
     window._preserveScroll(() => {
+        _expandedRulesGroupKey = null;
         window.setSidePanelOpen('rules', true);
         for (const rule of window.rules) {
             if (rule.status === 'proposed' || rule.status === 'draft') _seenRuleIds.add(rule.id);
@@ -146,6 +147,14 @@ async function remindAgents() {
 // ---------------------------------------------------------------------------
 // Render
 // ---------------------------------------------------------------------------
+
+function setRulesGroupExpanded(header, expanded) {
+    const items = header.nextElementSibling;
+    header.setAttribute('aria-expanded', String(expanded));
+    header.classList.toggle('collapsed', !expanded);
+    items.classList.toggle('collapsed', !expanded);
+    items.inert = !expanded;
+}
 
 function renderRulesPanel() {
     const rules = window.rules;
@@ -211,11 +220,13 @@ function renderRulesPanel() {
     for (const group of [drafts, ...activeGroups.values(), archive]) {
         group.items.sort((a, b) => b.id - a.id);
 
-        const isCollapsible = group.key === 'archived';
-        const isCollapsed = isCollapsible && !_rulesArchivedExpanded;
+        const accordionKey = group.key === 'active' ? `active:${ruleRoleKey(group.label)}` : group.key;
+        const itemsId = `rules-group-items-${encodeURIComponent(accordionKey)}`;
 
-        const header = document.createElement('div');
-        header.className = 'rules-group-header ' + group.key + (isCollapsed ? ' collapsed' : '');
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.className = 'rules-group-header ' + group.key;
+        header.setAttribute('aria-controls', itemsId);
         const isEmpty = group.items.length === 0;
         if (group.key === 'active') {
             const divider = document.createElement('span');
@@ -234,14 +245,13 @@ function renderRulesPanel() {
             header.textContent = isEmpty ? group.label : `${group.label} (${group.items.length})`;
         }
         if (isEmpty) header.classList.add('empty-group');
-        if (isCollapsible) {
-            header.onclick = () => {
-                _rulesArchivedExpanded = !_rulesArchivedExpanded;
-                header.classList.toggle('collapsed');
-                const container = header.nextElementSibling;
-                if (container) container.classList.toggle('collapsed');
-            };
-        }
+        header.onclick = () => {
+            const expanded = _expandedRulesGroupKey !== accordionKey;
+            const previous = list.querySelector('.rules-group-header[aria-expanded="true"]');
+            if (previous) setRulesGroupExpanded(previous, false);
+            if (expanded) setRulesGroupExpanded(header, true);
+            _expandedRulesGroupKey = expanded ? accordionKey : null;
+        };
 
         // Drop target: drag a rule card onto this header to change its status
         header.addEventListener('dragover', (e) => {
@@ -273,7 +283,8 @@ function renderRulesPanel() {
         list.appendChild(header);
 
         const itemsContainer = document.createElement('div');
-        itemsContainer.className = 'rules-group-items' + (isCollapsed ? ' collapsed' : '');
+        itemsContainer.id = itemsId;
+        itemsContainer.className = 'rules-group-items';
         const itemsInner = document.createElement('div');
         itemsInner.className = 'rules-group-items-inner';
 
@@ -352,6 +363,7 @@ function renderRulesPanel() {
 
         itemsContainer.appendChild(itemsInner);
         list.appendChild(itemsContainer);
+        setRulesGroupExpanded(header, _expandedRulesGroupKey === accordionKey);
     }
 
     // Centered helper text at bottom
