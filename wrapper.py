@@ -561,23 +561,67 @@ def _report_rule_sync(server_port: int, agent_name: str, epoch: int, token: str 
         pass
 
 
+def _exchange_mention_recovery(port, name, token, identity, attempts, ready, reserved_id):
+    import urllib.request
+
+    body = json.dumps({"mention_recovery": {
+        "identity_id": identity, "attempts": attempts, "ready": ready, "reserved_id": reserved_id,
+    }}).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/heartbeat/{name}",
+        method="POST", data=body, headers=_auth_headers(token, include_json=True),
+    )
+    with urllib.request.urlopen(request, timeout=3) as response:
+        return json.loads(response.read()).get("mention_wake")
+
+
 def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = False, trigger_flag=None,
                    server_port: int = 8300, get_token_fn=None, refresh_interval: int = 10,
-                   get_identity_id_fn=None):
+                   get_identity_id_fn=None, input_ready=None):
     """Poll queue file and inject an MCP read task when triggered."""
     first_mention = True
     last_rules_epoch = 0  # 0 = unknown/cold start — will inject on first trigger
     trigger_count = 0
+    recovery_identity = None
+    attempts = {}
+    followup = None
+    next_recovery_poll = 0
+    last_injection = float("-inf")
     while True:
         try:
-            _, queue_file = get_identity_fn()
+            name, queue_file = get_identity_fn()
             identity_id = get_identity_id_fn() if get_identity_id_fn else ""
             entry = take_trigger(queue_file, identity_id)
+            if input_ready is not None and identity_id and get_token_fn:
+                if recovery_identity != identity_id:
+                    recovery_identity = identity_id
+                    attempts.clear()
+                    followup = None
+                    next_recovery_poll = 0
+                now = time.monotonic()
+                ready = entry is None and now - last_injection >= 3 and input_ready()
+                if entry is None and now >= next_recovery_poll and (attempts or ready):
+                    next_recovery_poll = now + 5
+                    try:
+                        recovered = _exchange_mention_recovery(
+                            server_port, name, get_token_fn(), identity_id,
+                            list(attempts.values()), ready, followup["message_id"] if followup else None,
+                        )
+                    except (OSError, ValueError):
+                        pass  # Keep queued reports for the next exchange.
+                    else:
+                        attempts.clear()
+                        if ready:
+                            followup = recovered
+                            if followup and input_ready() and get_identity_id_fn() == identity_id:
+                                entry, followup = {**followup, "mention_followup": True}, None
             if entry is not None:
+                is_followup = entry.get("mention_followup") is True
                 # Signal activity before injecting, including while the CLI is thinking.
                 if trigger_flag is not None:
                     trigger_flag[0] = True
-                time.sleep(0.5)
+                if not is_followup:
+                    time.sleep(0.5)
 
                 channel = entry.get("channel", "general")
                 job_id = entry.get("job_id")
@@ -588,6 +632,13 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                     prompt = f"use mcp to read job_id={job_id} - your suggestion was accepted, take appropriate action and respond"
                 elif job_id:
                     prompt = f"use mcp to read job_id={job_id} - you're mentioned in a job thread, take appropriate action and respond"
+                elif is_followup:
+                    message_id = entry["message_id"]
+                    since_id = message_id - 1 or -1
+                    prompt = (
+                        f"use mcp to read #{channel} - you're mentioned in message #{message_id}, take appropriate action and respond. "
+                        f"If the default read does not include that message, use chat_read for #{channel} with since_id={since_id}."
+                    )
                 else:
                     prompt = f"use mcp to read #{channel} - you're mentioned, take appropriate action and respond"
 
@@ -622,6 +673,7 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                 # Flatten to single line — multi-line text triggers paste
                 # detection in CLIs (Claude Code shows "[Pasted text +N]")
                 # which can break injection of long session prompts
+                accepted = False
                 try:
                     delivered = inject_fn(prompt.replace("\n", " "))
                 except Exception:
@@ -629,10 +681,18 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                     # lost acknowledgement can follow a successful paste.
                     print("  [wrapper] Prompt delivery was not confirmed; check the agent before resending.", flush=True)
                 else:
+                    accepted = delivered is not False
                     # tmux reports unconfirmed delivery with False instead of raising.
-                    if delivered is not False and rules_epoch is not None:
+                    if accepted and rules_epoch is not None:
                         last_rules_epoch = rules_epoch
                         _report_rule_sync(server_port, current_name, rules_epoch, _token)
+                if input_ready is not None:
+                    last_injection = time.monotonic()
+                    message_id = entry.get("message_id" if is_followup else "mention_id")
+                    if (identity_id and type(message_id) is int
+                            and message_id >= attempts.get(channel, {}).get("message_id", -1)):
+                        attempts[channel] = {"message_id": message_id, "accepted": accepted}
+                        next_recovery_poll = 0
         except Exception:
             pass
 
@@ -953,12 +1013,23 @@ def main():
     threading.Thread(target=_watcher_monitor, daemon=True).start()
 
     _activity_checker = None
+    _ready_sample = None
 
     def _set_activity_checker(checker):
         nonlocal _activity_checker
         _activity_checker = checker
 
+    def input_ready():
+        sample = _ready_sample
+        if not sample or sample[0] is not _activity_checker:
+            return False
+        _, since, observed_at = sample
+        return observed_at - since >= 2 and time.monotonic() - observed_at <= 2
+
+    watcher_kwargs["input_ready"] = input_ready
+
     def _activity_monitor():
+        nonlocal _ready_sample
         last_active = None
         last_known = None
         last_report_time = 0
@@ -966,13 +1037,24 @@ def main():
         REPORT_INTERVAL = 3  # re-send state every 3s while active (keeps server lease fresh)
         while True:
             time.sleep(1)
-            if not _activity_checker:
+            checker = _activity_checker
+            if not checker:
+                _ready_sample = None
                 continue
             try:
-                active = _activity_checker()
+                active = checker()
                 known = active is not None
-                needs = bool(getattr(_activity_checker, "needs_input", lambda: False)())
+                needs = bool(getattr(checker, "needs_input", lambda: False)())
                 now = time.monotonic()
+                previously_ready = _ready_sample
+                if active is False and not needs and getattr(checker, "input_ready", lambda: False)():
+                    since = now
+                    if (previously_ready and previously_ready[0] is checker
+                            and now - previously_ready[2] <= 2):
+                        since = previously_ready[1]
+                    _ready_sample = (checker, since, now)
+                else:
+                    _ready_sample = None
                 # Send on state change, periodically while active (refresh lease),
                 # or periodically while idle (keep presence alive)
                 IDLE_REPORT_INTERVAL = 8  # keep-alive while idle
@@ -1001,7 +1083,7 @@ def main():
                     last_needs = needs
                     last_report_time = now
             except Exception:
-                pass
+                _ready_sample = None
 
     threading.Thread(target=_activity_monitor, daemon=True).start()
 

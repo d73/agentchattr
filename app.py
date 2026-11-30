@@ -1342,10 +1342,17 @@ async def _handle_new_message(msg: dict):
     # Human @mentions are always allowed (the session engine handles pausing).
     allowed = session_engine.get_allowed_wake_target(channel) if session_engine and sender_is_agent else None
     target_identity = decision_author_id or (allowed[1] if allowed else None)
+    mention_id = (
+        msg.get("id")
+        if not sender_is_agent and msg_type == "chat" and not decision_author_id
+        and not cmd_word.startswith("/") and router.parse_mentions(text)
+        else None
+    )
 
     import mcp_bridge
     for target in targets:
         # Skip pending instances — they haven't been named/claimed yet
+        inst = None
         if registry:
             inst = registry.get_instance(target)
             if inst and inst.get("state") == "pending":
@@ -1359,9 +1366,11 @@ async def _handle_new_message(msg: dict):
             continue
         if not agents.is_available(target):
             continue
+        wake = {"identity_id": target_identity} if target_identity else {}
+        if inst and mention_id is not None:
+            wake = {"identity_id": inst["identity_id"], "mention_id": mention_id}
         try:
-            await agents.trigger(target, message=chat_msg, channel=channel, prompt=custom_prompt,
-                                 **({"identity_id": target_identity} if target_identity else {}))
+            await agents.trigger(target, message=chat_msg, channel=channel, prompt=custom_prompt, **wake)
         except OSError:
             log.exception("Failed to queue wake for %s in #%s", target, channel)
             store.add("system", f"Could not queue a wake for @{target}.",
@@ -1522,6 +1531,11 @@ def _on_registry_change():
             # Only include active instances in routing (pending ones are inert).
             instance_names = registry.get_active_names()
             router.update_agents(base_names + instance_names)
+    if agents is not None and registry is not None:
+        try:
+            agents.mentions.prune(registry.get_identity_ids)
+        except OSError:
+            log.exception("Could not prune mention recovery state")
     if agents is not None and jobs is not None:
         agents.dispatch_job_invitations(jobs)
     # Broadcast to WebSocket clients
@@ -1992,6 +2006,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     for c in room_settings.get("archived_channels", [])
                 ]
                 store.rename_channel(old_name, new_name)
+                if agents:
+                    try:
+                        agents.mentions.rename_channel(old_name, new_name)
+                    except OSError:
+                        log.exception("Could not migrate mention recovery state for #%s", old_name)
                 import mcp_bridge
                 mcp_bridge.migrate_cursors_rename(old_name, new_name)
                 _save_settings()
@@ -2014,6 +2033,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     c for c in room_settings.get("archived_channels", []) if c != name
                 ]
                 store.delete_channel(name)
+                if agents:
+                    try:
+                        agents.mentions.delete_channel(name)
+                    except OSError:
+                        log.exception("Could not remove mention recovery state for #%s", name)
                 import mcp_bridge
                 mcp_bridge.migrate_cursors_delete(name)
                 _save_settings()
@@ -3142,8 +3166,10 @@ async def heartbeat(agent_name: str, request: Request):
     mcp_bridge._touch_presence(current_name)
     # Optional activity report from wrapper's terminal monitor
     _activity_changed = False
+    recovery = None
     try:
         body = await request.json()
+        recovery = body.get("mention_recovery")
         if isinstance(body.get("activity_known"), bool):
             known = body["activity_known"]
             if mcp_bridge.is_activity_known(current_name) != known:
@@ -3170,6 +3196,26 @@ async def heartbeat(agent_name: str, request: Request):
     resp = {"ok": True, "name": current_name}
     if auth_inst:
         resp["pending"] = auth_inst["state"] == "pending"
+        if (not resp["pending"] and agents and isinstance(recovery, dict)
+                and recovery.get("identity_id") == auth_inst["identity_id"]):
+            try:
+                attempts = recovery.get("attempts")
+                if isinstance(attempts, list):
+                    for attempt in attempts:
+                        if (isinstance(attempt, dict) and type(attempt.get("message_id")) is int
+                                and type(attempt.get("accepted")) is bool):
+                            agents.mentions.terminal_attempt(
+                                auth_inst["identity_id"], attempt["message_id"], attempt["accepted"],
+                            )
+                if recovery.get("ready") is True:
+                    reserved_id = recovery.get("reserved_id")
+                    resp["mention_wake"] = agents.mentions.claim(
+                        auth_inst["identity_id"], store.get_by_id,
+                        reserved_id=reserved_id if type(reserved_id) is int else None,
+                    )
+            except OSError:
+                log.exception("Could not update mention recovery state")
+                return JSONResponse({"error": "Mention recovery state could not be saved"}, status_code=503)
     return resp
 
 

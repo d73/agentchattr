@@ -498,6 +498,10 @@ class RuntimeRegistry:
         with self._lock:
             return list(self._instances.keys())
 
+    def get_identity_ids(self) -> set[str]:
+        with self._lock:
+            return {inst.identity_id for inst in (*self._instances.values(), *self._reclaimable.values())}
+
     def get_active_names(self) -> list[str]:
         with self._lock:
             return [n for n, i in self._instances.items() if i.state == "active"]

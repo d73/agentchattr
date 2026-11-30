@@ -668,6 +668,14 @@ def _update_cursor(sender: str, msgs: list[dict], channel: str | None):
         _save_cursors()
 
 
+def _record_mention_delivery(authenticated: dict | None, messages: list[dict]):
+    if authenticated and agents and messages:
+        try:
+            agents.mentions.delivered(authenticated["identity_id"], messages)
+        except OSError:
+            log.exception("Could not persist mention delivery receipts")
+
+
 def chat_read(
     sender: str = "",
     since_id: int = 0,
@@ -776,6 +784,7 @@ def chat_read(
         msgs = unread[:limit]
 
     serialized = _serialize_messages(msgs, has_more=has_more)
+    _record_mention_delivery(authenticated, msgs)
     if not since_id:
         _update_cursor(sender, msgs, ch)
 
@@ -817,13 +826,14 @@ def chat_resync(
     to the latest returned message id.
     Pass channel to filter by channel name (default: all channels).
     """
-    sender, err = _resolve_tool_identity(sender, ctx, field_name="sender", required=True)
+    sender, authenticated, err = _resolve_tool_actor(sender, ctx, field_name="sender", required=True)
     if err:
         return err
     ch = channel if channel else None
     msgs = store.get_recent(limit, channel=ch)
     _update_cursor(sender, msgs, ch)
     serialized = _serialize_messages(msgs)
+    _record_mention_delivery(authenticated, msgs)
     return serialized
 
 
