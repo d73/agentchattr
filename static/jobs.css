@@ -140,8 +140,10 @@
 .job-assignment-worker:has(.job-assignment-dot) { --assignment-color: var(--success); }
 .job-assignment-review { --assignment-color: var(--warning); }
 .job-assignment-manual { --assignment-color: var(--info); }
+.job-waiting-on-agent { --assignment-color: var(--info); }
+.job-waiting-on-human { --assignment-color: var(--warning); }
 
-.job-assignment:is(.job-assignment-review, .job-assignment-manual, :has(.job-assignment-dot)) {
+.job-assignment:is(.job-assignment-review, .job-assignment-manual, .job-waiting-on, :has(.job-assignment-dot)) {
     color: var(--assignment-color);
     background: color-mix(in srgb, var(--assignment-color) 12%, transparent);
     border-color: color-mix(in srgb, var(--assignment-color) 38%, transparent);
