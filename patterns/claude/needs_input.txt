@@ -1,9 +1,9 @@
 # Claude Code prompts. Whole-line patterns; the bare question lines ("Do you want to make this edit...?") are paired with option rows in code.
-# Option 3 of every permission menu; stays valid if the question wording changes.
-re: ^[\s│|╭╰─❯>›•●]*\d\.\s+no,?\s+and\s+tell\s+claude\s+what\s+to\s+do\s+differently(?:\s*\([^)\n]*\))?[\s│|╮╯─]*$
+# A rejection that requests feedback, for example: 3. No, and tell Claude what to do differently (esc)
+match: claude approval - reject and give feedback
 # Plan approval: "1. Yes, and auto-accept edits" / "2. Yes, and manually approve edits" / "3. No, keep planning".
-re: ^[\s│|╭╰─❯>›•●]*[12]\.\s+yes,?\s+(?:and|clear context and)\s+(?:auto-accept|manually approve|bypass permissions)\b[^\n]{0,60}$
+match: claude approval - choose plan permissions
 3. No, keep planning
 3. No keep planning
 # Question form footer with the navigation hint: "Enter to select · ↑/↓ to navigate · Esc to cancel".
-re: ^[\s│|]*enter to (?:select|submit)\s*[·•|,][^\n]*esc to cancel[\s│|]*$
+match: claude prompt - select or submit with navigation

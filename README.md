@@ -187,9 +187,13 @@ Patterns live in `patterns/<agent>/working.txt`, `idle.txt`, and `needs_input.tx
 2. Yes, allow * for this session
 starts: Press Enter to confirm
 ends: [y/n]
+# A single-use Codex approval, for example: 1. Yes, just this once (y)
+match: codex approval - allow once
 ```
 
-The matcher strips terminal border and selection symbols, common trailing key hints, and repeated whitespace before comparing readable rules. Quotes and prose remain significant. Complex patterns that cannot be expressed safely as readable lines can use `re:` followed by a Python regular expression; these match the original row and keep the same timeout limits. Some bundled rules retain `re:` to preserve their existing precise behavior.
+Plain text and the partial-row rules ignore terminal border and selection symbols, common trailing key hints, and repeated whitespace. Quotes and prose remain significant. A `match:` rule uses a predefined matcher from `pattern_loader.py`. Copy its name from a shipped pattern file, or comment out its line to disable it for that file. Matcher names are case-insensitive. The file still determines which profile and state use the rule. An unknown name is reported with its file and line number.
+
+Advanced custom rules can use `re:` followed by a Python regular expression. Both `match:` and `re:` use the original screen row and the same timeout limits. To match text beginning with the reserved `match:` prefix literally, use a custom rule such as `re: ^match: example$`.
 
 Only the last 12 rows are searched for working, eight for idle, and 20 for attention. Attention takes priority over working, and working over idle. The question-plus-option rule is kept in code. A background terminal count by itself does not establish that an agent is working. Screen changes and injected messages remain fallbacks, and the Windows quiet debounce still applies.
 

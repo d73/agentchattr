@@ -5,7 +5,7 @@ from io import StringIO
 import tempfile
 import unittest
 
-from pattern_loader import PatternStore, preview, validate_files
+from pattern_loader import ROOT, PatternStore, compile_rule, parse_file, preview, validate_files
 
 
 class PatternLoaderTests(unittest.TestCase):
@@ -123,6 +123,25 @@ A literal \* star
         self.write('codex', 'working', '# comment\nre: [invalid\n')
         self.assertIn('working.txt:2', validate_files(self.root)[0])
 
+    def test_unknown_named_matcher_reports_location_and_retains_the_previous_set(self):
+        self.write('codex', 'needs_input', '# comment\nmatch: nonexistent matcher\n')
+        self.write('_shared', 'working', 'CHANGED\n')
+        expected_error = "needs_input.txt:2: unknown screen matcher 'nonexistent matcher'"
+        self.assertIn(expected_error, validate_files(self.root)[0])
+
+        self.advance()
+        with self.assertLogs('pattern_loader', level='WARNING') as log:
+            self.assertEqual(self.store.classify('APPROVE')[0], 'needs_input')
+        self.assertIn(expected_error, log.output[0])
+        self.assertEqual(self.store.classify('WORKING')[0], 'working')
+        self.assertIsNone(self.store.classify('CHANGED')[0])
+
+        self.write('codex', 'needs_input', 'MATCH: CODEX APPROVAL - ALLOW ONCE\n')
+        self.advance()
+        self.assertEqual(self.store.classify('1. Yes, just this once (shift+tab)')[0], 'needs_input')
+        self.assertEqual(self.store.classify('CHANGED')[0], 'working')
+        self.assertIsNone(self.store.classify('APPROVE')[0])
+
     def test_isolated_codex_fixtures_cover_new_approval_and_trailing_status(self):
         fixtures = Path(__file__).parent / 'fixtures/screen_patterns'
         store = PatternStore('codex', fixtures)
@@ -191,6 +210,34 @@ A literal \* star
 class DistributedPatternTests(unittest.TestCase):
     def test_distributed_patterns_compile(self):
         self.assertEqual(validate_files(), [])
+
+    def test_shipped_named_matchers_match_the_exact_legacy_regexes_in_order(self):
+        fixtures = Path(__file__).parent / 'fixtures/screen_patterns'
+        count = 0
+        for file in sorted(ROOT.glob('*/*.txt')):
+            relative = file.relative_to(ROOT)
+            with self.subTest(file=relative):
+                rules = [rule.strip() for _, rule in parse_file(file)]
+                self.assertFalse(any(rule.lower().startswith('re:') for rule in rules))
+                named = [rule for rule in rules if rule.lower().startswith('match:')]
+                fixture = fixtures / relative
+                legacy = ([rule for _, rule in parse_file(fixture) if rule.lower().startswith('re:')]
+                          if fixture.is_file() else [])
+                self.assertEqual(len(named), len(legacy))
+                for modern, original in zip(named, legacy, strict=True):
+                    compiled, raw = compile_rule(modern)
+                    expected, expected_raw = compile_rule(original)
+                    self.assertEqual((compiled.pattern, compiled.flags, raw),
+                                     (expected.pattern, expected.flags, expected_raw))
+                    count += 1
+        self.assertEqual(count, 13)
+
+    def test_named_matcher_keeps_the_original_row_and_profile_scope(self):
+        spinner = '⣾  Calling MCP tool...'
+        store = PatternStore('antigravity')
+        self.assertEqual(store.classify('│ ' + spinner)[0], 'working')
+        self.assertIsNone(store.classify('❯ ' + spinner)[0])
+        self.assertIsNone(PatternStore('codex').classify(spinner)[0])
 
     def test_trigger_echo_does_not_request_attention(self):
         store = PatternStore('codex')

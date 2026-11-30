@@ -1,2 +1,3 @@
 # Add agent-specific rules here.
-re: ^[^\w(:]*[^\W\d_][\w …\.\-]{0,40}?\s*\((?=[^)\n]*(?:esc|ctrl\+c) to (?:interrupt|cancel))(?=[^)\n]*\d+\s*[smh]\b)[^)\n]*[·•,][^)\n]*\)(?:\s*[·•|].*)?\s*$
+# A timed status with an optional footer, for example: Working (3s · esc to interrupt) · 1 background terminal running
+match: codex working - timed interrupt hint with optional footer

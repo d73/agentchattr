@@ -1,3 +1,5 @@
 # Add agent-specific rules here.
-re: ^[\s│|╭╰─❯>›•●]*1\.\s+yes,?\s+just\s+this\s+once(?:\s*\([^)]*\))?[\s│|╮╯─]*$
-re: ^[\s│|╭╰─❯>›•●]*[12]\.\s+yes,?\s+and\s+allow\s+(?:these\s+permissions|this\s+host)\s+for\s+this\s+(?:session|conversation)(?:\s*\([^)]*\))?[\s│|╮╯─]*$
+# A single-use approval, for example: 1. Yes, just this once (y)
+match: codex approval - allow once
+# A session approval for permissions or a host, for example: 2. Yes, and allow these permissions for this session
+match: codex approval - allow for this session
