@@ -26,3 +26,7 @@ def mention_role(role: str) -> tuple[str, str]:
     if alias in {"worker", "workers"}:
         return "workers", "Workers"
     return alias, label
+
+
+def is_leader_role(role: object) -> bool:
+    return isinstance(role, str) and mention_role(role)[0] == "leaders"

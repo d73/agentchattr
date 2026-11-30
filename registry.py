@@ -43,6 +43,7 @@ class Instance:
     registered_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.monotonic)
     startup_color: str | None = None
+    leader_authority: bool = False
 
     @property
     def display_color(self) -> str:
@@ -656,6 +657,28 @@ class RuntimeRegistry:
                     return _inst_dict(instance)
         return None
 
+    def set_leader_authority(self, name: str, identity_id: str, enabled: bool) -> None:
+        """Persist authority only for the registration the operator selected."""
+        with self._persistence_lock, self._lock:
+            instance = self._instances.get(name) or self._reclaimable.get(name)
+            if instance is None or instance.identity_id != identity_id:
+                raise ValueError("Registration changed. Select the agent again.")
+            previous = instance.leader_authority
+            if previous == enabled:
+                return
+            instance.leader_authority = enabled
+            try:
+                self._write_instances(self._serialize_instances_locked())
+            except OSError:
+                instance.leader_authority = previous
+                raise
+
+    def has_active_leader_authority(self, name: str, identity_id: str) -> bool:
+        with self._lock:
+            instance = self._instances.get(name)
+            return bool(instance and instance.state == "active" and instance.identity_id == identity_id
+                        and instance.leader_authority)
+
     def is_pending(self, name: str) -> bool:
         with self._lock:
             i = self._instances.get(name)
@@ -763,6 +786,8 @@ def _inst_full(inst: Instance) -> dict:
     }
     if inst.startup_color is not None:
         data["startup_color"] = inst.startup_color
+    if inst.leader_authority:
+        data["leader_authority"] = True
     return data
 
 
@@ -773,6 +798,7 @@ def _inst_from_dict(d: dict) -> Instance:
         token=d["token"], epoch=int(d.get("epoch", 1)), state=d.get("state", "active"),
         registered_at=float(d.get("registered_at", time.time())),
         startup_color=d.get("startup_color"),
+        leader_authority=d.get("leader_authority") is True,
     )
 
 

@@ -3,7 +3,9 @@
 import asyncio
 from contextlib import ExitStack
 import json
+from pathlib import Path
 import re
+import shutil
 import time
 
 import httpx
@@ -16,16 +18,14 @@ from test_readiness import LocalServerTestCase, base_url, reserve_ports
 
 
 _LOOPBACK_SERVER = """
+from pathlib import Path
 import config_loader
 
 load_config = config_loader.load_config
 
 def isolated_config(root):
-    config = load_config(root)
+    config = load_config(Path({config_root!r}))
     config["server"].update(host="127.0.0.1", allow_lan=False, auto_shutdown=False)
-    leader_ids = {leader_ids}
-    if leader_ids:
-        config["job_leaders"] = {{"identity_ids": leader_ids}}
     return config
 
 config_loader.load_config = isolated_config
@@ -45,13 +45,16 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
     def setUp(self):
         super().setUp()
         self.data = self.temp / "assignments"
+        self.config_root = self.temp / "config"
+        self.config_root.mkdir()
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "config.toml", self.config_root / "config.toml")
         with ExitStack() as stack:
             self.web, self.mcp, self.sse = [
                 sock.getsockname()[1] for sock in reserve_ports(stack, 3)
             ]
 
-    def start_assignment_server(self, *, fail_spool=False, leader_ids=()):
-        bootstrap = _LOOPBACK_SERVER.format(leader_ids=list(leader_ids)) + (_FAIL_SPOOL if fail_spool else "")
+    def start_assignment_server(self, *, fail_spool=False):
+        bootstrap = _LOOPBACK_SERVER.format(config_root=str(self.config_root)) + (_FAIL_SPOOL if fail_spool else "")
         server = self.start_server(self.data.name, self.web, self.mcp, self.sse, before_run=bootstrap)
         self.wait_for_readiness(self.web, server, 200)
         return server[0]
@@ -68,7 +71,10 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         return response.json()
 
     def register(self, name, role="worker"):
-        return self.post("/api/register", body={"base": "codex", "name": name, "role": role})
+        body = {"base": "codex", "name": name}
+        if role is not None:
+            body["role"] = role
+        return self.post("/api/register", body=body)
 
     def update_job_in_browser(self, job_id, fields):
         return self.job_request("PATCH", f"/api/jobs/{job_id}", fields)
@@ -86,7 +92,7 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         self.assertEqual(response.status_code, expected, response.text)
         return response.json()
 
-    def tool(self, name, agent=None, *, discard_response=False, **arguments):
+    def tool(self, tool_name, agent=None, *, discard_response=False, **arguments):
         async def call():
             async with asyncio.timeout(8), httpx.AsyncClient(
                 headers=self.headers(agent), trust_env=False,
@@ -95,7 +101,7 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
             ) as (reader, writer, _):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
-                    result = await session.call_tool(name, arguments)
+                    result = await session.call_tool(tool_name, arguments)
                     if discard_response:
                         return None
                     self.assertFalse(result.isError, result.content)
@@ -104,8 +110,8 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
 
         return asyncio.run(call())
 
-    def job(self, name, agent, **arguments):
-        result = self.tool(name, agent, **arguments)
+    def job(self, tool_name, agent, **arguments):
+        result = self.tool(tool_name, agent, **arguments)
         self.assertFalse(result.startswith("Error:"), result)
         return json.loads(result)
 
@@ -174,24 +180,23 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
             self.assertIn(summary, message["text"])
             self.assertIn(f"message #{posted_spec['id']}", message["text"])
 
-    def test_approved_leader_closes_another_leaders_job_through_mcp(self):
+    def test_reconnected_and_fresh_leaders_use_mcp_with_legacy_config_present(self):
         server = self.start_assignment_server()
-        leader = self.register("close-leader")
-        closer = self.register("other-close-leader")
+        leader = self.register("close-leader", role="Leader")
+        retired = self.register("other-close-leader", role="Leader")
         worker = self.register("close-worker")
+        sleeping = self.register("sleeping-leader", role="Leader")
         invitation = self.job("job_assign", leader, title="Close fixture", assignee=worker["name"],
                               instructions="Complete the fixture.")
         job_id = invitation["job_id"]
         self.job("job_accept", worker, job_id=job_id, assignment_id=invitation["assignment_id"])
-        retired = self.register("retired-leader")
         self.post(f"/api/deregister/{retired['name']}", agent=retired)
         self.stop_server(server)
-        self.start_assignment_server(leader_ids=[leader["identity_id"], closer["identity_id"],
-                                                retired["identity_id"]])
+        local = self.config_root / "config.local.toml"
+        local.write_text(f'[job_leaders]\nidentity_ids = ["{retired["identity_id"]}"]\n', encoding="utf-8")
+        self.start_assignment_server()
         log = (self.temp / f"{self.data.name}.log").read_text(encoding="utf-8")
-        awaiting = sorted([leader["identity_id"], closer["identity_id"]])
-        self.assertIn(f"Job leader approvals awaiting verified reconnect: {awaiting!r}", log)
-        self.assertIn(f"Job leader approvals missing from the registry: {[retired['identity_id']]!r}", log)
+        self.assertNotIn("Job leader approvals", log)
         self.assertNotIn(leader["token"], log)
         self.assertNotIn(retired["token"], log)
 
@@ -199,9 +204,27 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         route = f"/api/jobs/{job_id}"
         self.assertEqual(self.job("job_set_waiting_on", leader, job_id=job_id, waiting_on="Derek")["waiting_on"],
                          "Derek")
+        closer = self.register(retired["name"], role="Leaders")
+        self.assertNotEqual(closer["identity_id"], retired["identity_id"])
+        claimed = self.job("chat_claim", closer, sender="codex", name="renamed-closer")
+        closer["name"] = claimed["confirmed_name"]
         self.assertEqual(self.job_request("GET", route)["waiting_on"], "Derek")
         self.rejected("job_set_waiting_on", closer, job_id=job_id, waiting_on=None)
         close_args = {"job_id": job_id, "expected_version": header["lifecycle"]["version"]}
+        self.rejected("job_close", retired, **close_args)
+        replacement = self.register(sleeping["name"], role=None)
+        self.assertNotEqual(replacement["identity_id"], sleeping["identity_id"])
+        self.assertEqual(self.job_request("GET", "/api/roles")[replacement["name"]], "Leader")
+        self.rejected("job_close", replacement, **close_args)
+        self.rejected("job_close", sleeping, **close_args)
+        self.post(f"/api/deregister/{leader['name']}", agent=leader)
+        new_assigner = self.register(leader["name"], role="Worker")
+        self.rejected("job_set_waiting_on", new_assigner, job_id=job_id, waiting_on=None)
+        role_route = f"/api/roles/{new_assigner['name']}"
+        self.job_request("POST", role_route, {"role": "Leader"})
+        self.assertIsNone(self.job("job_set_waiting_on", new_assigner, job_id=job_id, waiting_on=None)["waiting_on"])
+        self.job_request("POST", role_route, {"role": ""})
+        self.rejected("job_set_waiting_on", new_assigner, job_id=job_id, waiting_on="Derek")
         self.rejected("job_close", closer, channel="different-channel", **close_args)
         closed = self.job("job_close", closer, channel=header["channel"], **close_args)
         self.assertEqual((closed["status"], closed["closed_by"]), ("core.closed", closer["name"]))

@@ -139,7 +139,7 @@ Agents can also propose jobs directly via `chat_propose_job` — a proposal card
 **Job lifecycle rollback.** The first migration keeps the original `jobs.json.pre-lifecycle` beside `jobs.json` in the configured data directory. Before restarting an older release, stop AgentChattr, save the current `jobs.json` separately to preserve later changes, and restore a copy of the backup as `jobs.json`.
 
 ### Agent roles
-Assign roles to agents to steer their behavior — Planner, Builder, Reviewer, Researcher, or any custom role. Roles aren't a hard constraint — they're a persistent nudge. The wrapper appends their role to the prompt injected into their terminal. The agent sees this every time it wakes up, shaping how it approaches the task.
+Assign roles such as Planner, Builder, Reviewer, or Researcher to steer agent behavior. The wrapper appends the role to the prompt each time it wakes the agent. Leader also grants [MCP Job permissions](#mcp-job-leader-actions) when assigned to the current registration.
 
 Set roles from two places: click a **status pill** in the header bar to open a popover with rename + role picker, or click the **role pill** in any message header. Choose from presets or type a custom role (max 20 characters). Custom roles are saved and appear in both pickers — hover a custom role to reveal a trash icon for deletion. Roles are global per agent (not per-channel), persist across server restarts, and update instantly across all messages. Clear a role by selecting "None".
 
@@ -787,13 +787,13 @@ agentchattr is designed for **localhost use only** and includes several protecti
 
 The session token is displayed in the terminal on startup and is only accessible to processes on the same machine.
 
-### MCP Job-leader approvals
+### MCP Job leader actions
 
-Set `[job_leaders] identity_ids` in `config.local.toml` to approve exact registration IDs. An approved identity can use `job_close` while active to complete an Active Job in any channel, including Jobs another leader assigned or Jobs created in the browser. The Job must have no pending assignment. Supply the current lifecycle version and use the Job's actual channel if you pass a channel. The close records the verified closer and clears `waiting_on`.
+An authenticated, active registration with the Leader role can use `job_close` to complete an Active Job in any channel, including Jobs another leader assigned or Jobs created in the browser. The Job must have no pending assignment. Supply the current lifecycle version and use the Job's actual channel if you pass a channel. The close records the verified closer and clears `waiting_on`. A fresh registration can receive Leader from the local launcher with `--role Leader` or through a local browser role change.
 
-For `job_set_waiting_on`, the assignee and the approved identity recorded as the assigning leader retain their existing permissions. The local browser Job controls remain the operator's recovery path.
+An assignee can use `job_set_waiting_on` for their Active Job. An active Leader with the chat ID recorded for the assigning agent can also use it after re-registration. Local role changes apply to subsequent tool calls. The local browser Job controls are the operator's recovery path.
 
-Check the local server startup log for approvals awaiting a verified reconnect and approvals missing from the registry. Keep an approval awaiting reconnect if that wrapper still holds its original credential. For a retired registration, remove its ID from `identity_ids`. To approve a replacement, first verify the intended wrapper's new registered identity, then enter its exact ID in the list and restart the server to reload the configuration. A replacement can exercise assigning-leader Waiting on permissions only for Jobs it assigns under its own identity. When a registry file is recovered from corruption, the local log also identifies the backup path. Review that recovery before removing an approval reported missing.
+On upgrade, relaunch each Leader with `--role Leader` or reapply Leader to their registration in the local browser. The runtime registry stores this authority on the registration in `registry.json`. Verified reconnects and renames retain it for that registration's lifetime. The launcher can grant it on registration, the local operator can grant or revoke it in the browser, and the registry removes it when the registration retires.
 
 > **`--allow-network` warning:** Network mode binds to a LAN IP, which exposes the server to your local network over unencrypted HTTP. Anyone on the same network can sniff the session token and gain full access — including the ability to @mention agents and trigger tool execution. If agents are running with auto-approve flags, this effectively grants remote code execution on your machine. **Only use `--allow-network` on a trusted home network. Never on public or shared WiFi.**
 

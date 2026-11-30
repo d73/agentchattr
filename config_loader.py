@@ -117,7 +117,7 @@ def load_config(root: Path | None = None) -> dict:
     with open(config_path, "rb") as f:
         config = tomllib.load(f)
     config.pop("plugins", None)
-    local_only_tables = ("operator", "job_approvals", "job_leaders")
+    local_only_tables = ("operator", "job_approvals")
     for name in local_only_tables:
         config.pop(name, None)
 

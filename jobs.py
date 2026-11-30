@@ -55,30 +55,16 @@ class AssignmentConflict(ValueError):
     """The Job no longer allows the requested assignment decision."""
 
 
-def job_leader_approval_status(config, registry) -> tuple[set[str], set[str], set[str]]:
-    """Return effective approvals, approvals awaiting authentication, and missing approvals."""
-    configured = config.get("job_leaders")
-    identities = configured.get("identity_ids") if isinstance(configured, dict) else None
-    if (not isinstance(identities, list) or not identities
-            or not all(isinstance(identity, str) and identity for identity in identities)):
-        return set(), set(), set()
-    approved = set(identities)
-    active, known = registry.get_identity_snapshot()
-    return approved & active, approved & (known - active), approved - known
-
-
-def authorize_assigning_leader(job, actor, effective_leader_ids):
-    """Require an effective Job leader identity that assigned this Job."""
+def authorize_assigning_leader(job, actor, is_leader):
+    """Require the active Leader registration that assigned this Job."""
     assignment = job.get("assignment")
     if not assignment:
         raise AssignmentConflict("Job was not assigned through job_assign; ask Derek to use the web UI.")
     assigner = assignment["assigned_by"]
-    if actor["identity_id"] != assignment["assigned_by_identity_id"]:
-        if actor["name"] == assigner:
-            raise AssignmentConflict(f"Stale or re-registered assigning identity; ask {assigner} or Derek.")
+    if actor["name"] != assigner:
         raise AssignmentConflict(f"Only the leader who assigned this Job can do that; ask {assigner} or Derek.")
-    if actor["identity_id"] not in effective_leader_ids:
-        raise AssignmentConflict("An active registration enabled in job_leaders.identity_ids is required; ask Derek.")
+    if not is_leader:
+        raise AssignmentConflict("An active registration with the Leader role is required; ask Derek.")
 
 
 def _waiting_on_history(job, waiting_on, actor, role, now):
@@ -762,12 +748,12 @@ class JobStore:
         self._fire("update", result)
         return result
 
-    def close_as_leader(self, job_id: int, *, channel: str | None, actor: dict, effective_leader_ids: set[str],
+    def close_as_leader(self, job_id: int, *, channel: str | None, actor: dict, is_leader: bool,
                         expected_version: int, note: str | None = None) -> dict | None:
-        """Let an approved leader complete one activation, with its audit and note in the same write."""
+        """Let a Leader complete one activation, with its audit and note in the same write."""
         identity_id = actor["identity_id"]
-        if identity_id not in effective_leader_ids:
-            raise AssignmentConflict("An active registration enabled in job_leaders.identity_ids is required; ask Derek.")
+        if not is_leader:
+            raise AssignmentConflict("An active registration with the Leader role is required; ask Derek.")
         if type(job_id) is not int or job_id <= 0:
             raise ValueError("job_id must be a positive integer.")
         if type(expected_version) is not int or expected_version < 0:
@@ -961,7 +947,7 @@ class JobStore:
         return result
 
     def update_waiting_on(self, job_id: int, waiting_on: str | None, *, agent: dict | None = None,
-                          effective_leader_ids: set[str] | None = None) -> dict | None:
+                          is_leader: bool = False) -> dict | None:
         waiting_on = normalize_waiting_on(waiting_on)
         with self._lock:
             job = next((item for item in self._jobs if item["id"] == job_id), None)
@@ -976,7 +962,7 @@ class JobStore:
                 else:
                     assigned = agent["name"] == job["assignee"]
                 if not assigned:
-                    authorize_assigning_leader(job, agent, effective_leader_ids or ())
+                    authorize_assigning_leader(job, agent, is_leader)
             if job.get("waiting_on") == waiting_on:
                 return self._snapshot(job)
             now = time.time()

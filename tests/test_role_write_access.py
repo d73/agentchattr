@@ -12,7 +12,7 @@ class RoleWriteAccessTests(unittest.TestCase):
         api = FastAPI()
         api.add_api_route("/api/register", app.register_agent, methods=["POST"])
         registry = Mock()
-        registry.register.return_value = {"name": "codex"}
+        registry.register.return_value = {"name": "codex", "identity_id": "registration-fixture"}
         body = {"base": "codex", "role": "Reviewer"}
 
         with (
@@ -33,7 +33,7 @@ class RoleWriteAccessTests(unittest.TestCase):
                 native = local.post("/api/register", json=body)
                 self.assertEqual(native.status_code, 200)
                 self.assertEqual(native.json()["role"], "Reviewer")
-                assign.assert_called_once_with("codex", "Reviewer")
+                assign.assert_called_once_with("codex", "Reviewer", "registration-fixture")
 
                 same_origin = local.post("/api/register", json=body, headers={"Origin": "http://127.0.0.1:8345"})
                 self.assertEqual(same_origin.status_code, 200)
@@ -69,5 +69,5 @@ class RoleWriteAccessTests(unittest.TestCase):
 
                 self.assertEqual(local.post(url, json=body, headers=headers).status_code, 200)
 
-            set_role.assert_called_once_with("fixture", "reviewer")
+            set_role.assert_called_once_with("fixture", "reviewer", registration=None)
             broadcast.assert_awaited_once()
