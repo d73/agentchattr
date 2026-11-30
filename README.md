@@ -376,6 +376,41 @@ mode = "local"
 
 Paths are relative to `config.local.toml`. Remove the plugin table and restart to unload it. An invalid plugin is skipped. The AgentChattr header warning shows the full path to `plugins.log` in the configured data directory.
 
+### Log rotation and history retention
+
+AgentChattr checks at server startup and once per hour. The `[rotation]` table in
+`config.toml` can override `max_bytes` (10 MiB), `max_days` (7 days), and
+`server_retention_days` (30 days).
+
+- Server stdout and stderr from the Windows server launcher, the team launcher's
+  `team-server.log`, and `plugins.log` rotate to timestamped ZIPs under
+  `<data_dir>/logs/` at the size or age limit. A log held open by another Windows
+  process is checked again on a later pass. Server-log ZIPs expire after 30 days
+  by default. New team logs use the configured data directory, and the previous
+  checkout-root team log is eligible for rotation there as well.
+- Chat moves messages older than the age limit into date-range ZIPs under
+  `<data_dir>/archive/`. If the remaining chat still reaches the size limit,
+  the oldest remaining messages are archived until the live file is at most
+  half the limit.
+- Jobs move closed records and their threads into ZIPs in the same archive
+  directory. Past the age limit, closed Jobs are eligible by last update time.
+  At the size limit, the oldest closed Jobs are also eligible. To Do and Active
+  Jobs stay live.
+
+Open a ZIP with any ZIP reader. It contains `manifest.json` with its payload
+SHA-256 and either `messages.jsonl`, `jobs.json`, or the original log filename.
+Chat and Job archives keep their original IDs and remain on disk until removed
+manually. These operational ZIPs use a separate format from the interactive
+project export/import feature.
+
+The rotation service owns the server-log ZIPs and removes expired ones during
+maintenance. The message and Job stores publish their own immutable ZIPs.
+Operators control their retention and remove them manually when appropriate.
+Rotation owns the temporary ZIPs and transaction markers and removes them
+when the operation finishes or recovers on the next run. The server log writer
+sets each current log's age marker on creation, and maintenance removes it
+when it rotates or finds the log missing.
+
 A plugin directory contains `__init__.py` with `HOST_API_VERSION = 1` and `register(host)`. A plugin can register an `APIRouter`, a mapping of tool suffixes to callables, and relative CSS and JavaScript assets. The host prefixes API paths with `/api/plugins/<id>/` and MCP names with `<id>_`. The optional synchronous `startup(host)` hook runs after registration is validated and before capabilities are made available. The plugin receives its settings, the data directory, a logger, and Job and agent service operations.
 
 Plugin HTTP routes require a browser session by default. To authenticate a single route with a dedicated service credential, pass `service_auth={(method, path): validator}` to `host.add_routes`. The `path` is the relative route template as declared on the router. The validator receives the request and returns `True` to authorize it. Core loopback and Origin checks run first.

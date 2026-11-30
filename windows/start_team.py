@@ -20,6 +20,7 @@ import webbrowser
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from config_loader import load_config
+from rotation import TEAM_OUTPUT
 from subprocess_helpers import run_hidden
 
 AGENTS = ("codex", "claude", "antigravity")
@@ -235,23 +236,22 @@ def main():
         return
 
     with startup_lock():
-        start_team(url, env, commands)
+        data_dir = ROOT / config.get("server", {}).get("data_dir", "./data")
+        start_team(url, env, commands, data_dir=data_dir)
 
 
-def start_team(url, env, commands):
+def start_team(url, env, commands, *, data_dir=None):
     # Fail closed before starting the server if process inspection is unavailable.
     inspect_agents(commands)
 
     token = server_session_token(url)
     if not token:
         print(f"Starting agentchattr at {url}...", flush=True)
-        log_path = ROOT / "team-server.log"
-        with log_path.open("ab") as log:
-            server = subprocess.Popen(
-                [sys.executable, "-u", str(ROOT / "run.py")], cwd=ROOT, env=env,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+        log_path = (data_dir if data_dir is not None else ROOT / "data") / TEAM_OUTPUT
+        server = subprocess.Popen(
+            [sys.executable, "-u", str(ROOT / "run.py"), "--capture-server-output", "team"],
+            cwd=ROOT, env=env, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
         deadline = time.monotonic() + 30
         while not token:
             if server.poll() is not None or time.monotonic() >= deadline:

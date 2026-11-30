@@ -13,6 +13,7 @@ from pathlib import Path
 
 from attachment_storage import UPLOAD_URL_PREFIX, upload_references
 from atomic_io import atomic_write_text
+from rotation import DAY, archive_records, archived_attachment_messages, archived_id, recover_rotation
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +22,7 @@ class MessageStore:
     def __init__(self, path: str):
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        recover_rotation(self._path, self._path.parent / "archive")
         self._todos_path = self._path.parent / "todos.json"
         self._id_path = self._path.with_name(self._path.name + ".next-id")
         # An unnamed, file-backed SQLite database is deleted when it closes.
@@ -243,6 +245,86 @@ class MessageStore:
         rows = self._db.execute("SELECT payload FROM messages ORDER BY position")
         atomic_write_text(self._path, (payload + "\n" for (payload,) in rows))
 
+    def archive_for_id(self, msg_id):
+        with self._lock:
+            return archived_id(self._path.parent / "archive", "messages", msg_id)
+
+    def rotate(self, limits, now):
+        """Archive past the retention limits while keeping the live SQL index in sync."""
+        with self._lock:
+            recover_rotation(self._path, self._path.parent / "archive")
+            if self._log_error or self._log_repair_required or not self._path.is_file():
+                return None
+            physical_size = self._path.stat().st_size
+            cutoff = now - limits.max_days * DAY
+            oldest, = self._db.execute("SELECT MIN(activity) FROM messages").fetchone()
+            if physical_size < limits.max_bytes and (oldest is None or oldest >= cutoff):
+                return None
+            self._db.execute("CREATE TEMP TABLE rotation_selection (position INTEGER PRIMARY KEY)")
+            try:
+                age_selection = self._db.execute(
+                    "INSERT INTO rotation_selection SELECT position FROM messages WHERE activity < ?",
+                    (cutoff,),
+                ).rowcount
+                self._select_size_overflow(limits, 0 if age_selection else physical_size)
+                rows = self._db.execute(
+                    "SELECT msg_id, activity FROM messages JOIN rotation_selection USING (position)"
+                )
+                ids, dates = [], []
+                for msg_id, timestamp in rows:
+                    ids.append(msg_id)
+                    if timestamp is not None and 0 < timestamp < 253402300800:
+                        dates.append(timestamp)
+                if not ids:
+                    return None
+                atomic_write_text(self._id_path, str(self._next_id))
+                self._db.execute("BEGIN")
+                try:
+                    result = archive_records(
+                        self._path, "messages", dates, ids,
+                        lambda: (line.encode("utf-8") for line in self._rotation_lines(archived=True)),
+                        self._rotation_lines, self._commit_rotation, now,
+                    )
+                except BaseException:
+                    self._db.rollback()
+                    raise
+                self._db.commit()
+                self._log_dirty = False
+                return result
+            finally:
+                self._db.execute("DROP TABLE rotation_selection")
+
+    def _select_size_overflow(self, limits, physical_size):
+        remaining = "position NOT IN (SELECT position FROM rotation_selection)"
+        line_size = "LENGTH(CAST(payload AS BLOB)) + 1"
+        live_bytes, = self._db.execute(
+            f"SELECT COALESCE(SUM({line_size}), 0) FROM messages WHERE {remaining}"
+        ).fetchone()
+        if max(live_bytes, physical_size) < limits.max_bytes:
+            return
+        rows = self._db.execute(
+            f"SELECT position, {line_size} FROM messages WHERE {remaining} ORDER BY activity, position"
+        )
+        positions = []
+        for position, size in rows:
+            positions.append((position,))
+            live_bytes -= size
+            if live_bytes <= limits.max_bytes // 2:
+                break
+        self._db.executemany("INSERT INTO rotation_selection VALUES (?)", positions)
+
+    def _rotation_lines(self, *, archived=False):
+        match = "IN" if archived else "NOT IN"
+        rows = self._db.execute(
+            f"SELECT payload FROM messages WHERE position {match} "
+            "(SELECT position FROM rotation_selection) ORDER BY position"
+        )
+        return (payload + "\n" for (payload,) in rows)
+
+    def _commit_rotation(self):
+        self._db.execute("DELETE FROM messages WHERE position IN (SELECT position FROM rotation_selection)")
+        self._rewrite()
+
     def next_job_id_from_history(self) -> int:
         """Reserve IDs referenced by breadcrumbs written before Job ID persistence."""
         highest_id = 0
@@ -349,6 +431,10 @@ class MessageStore:
                 yield (json.loads(payload) for (payload,) in rows)
             finally:
                 rows.close()
+
+    def archived_attachment_messages(self):
+        """Read archived messages while the caller holds the chat lock."""
+        return archived_attachment_messages(self._path.parent / "archive", "messages")
 
     def delete(self, msg_ids: list[int]) -> list[int]:
         """Delete messages by ID. Returns list of IDs actually deleted."""

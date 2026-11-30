@@ -30,6 +30,8 @@ def _parse_args():
     parser.add_argument("--upload-dir",    default=None, help="Override images.upload_dir (path)")
     parser.add_argument("--allow-network", action="store_true",
                         help="Allow binding to non-localhost hosts (with confirmation).")
+    parser.add_argument("--capture-server-output", choices=("split", "team"),
+                        help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -61,6 +63,24 @@ def _log_level() -> int:
 
 
 def main():
+    from config_loader import apply_cli_overrides, load_config
+    from rotation import SERVER_OUTPUT, TEAM_OUTPUT, ServerLogStream
+
+    args = _parse_args()
+    apply_cli_overrides()
+    config_path = ROOT / "config.toml"
+    if not config_path.exists():
+        print(f"Error: {config_path} not found")
+        sys.exit(1)
+    config = load_config(ROOT)
+    data_dir = Path(config.get("server", {}).get("data_dir", "./data")).resolve()
+
+    if args.capture_server_output == "team":
+        sys.stdout = sys.stderr = ServerLogStream(data_dir / TEAM_OUTPUT)
+    elif args.capture_server_output == "split":
+        sys.stdout = ServerLogStream(data_dir / SERVER_OUTPUT[0])
+        sys.stderr = ServerLogStream(data_dir / SERVER_OUTPUT[1])
+
     logging.basicConfig(
         level=_log_level(),
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
@@ -77,21 +97,6 @@ def main():
             file = PATTERN_ROOT / agent / f'{state}.txt'
             if not file.is_file():
                 logging.getLogger(__name__).warning('Screen pattern file missing: %s', file)
-
-    # Parse flags for --help support; the actual env propagation happens via
-    # the shared config_loader.apply_cli_overrides helper so run.py and the
-    # wrappers use identical extraction logic.
-    _parse_args()
-
-    from config_loader import apply_cli_overrides, load_config
-    apply_cli_overrides()
-
-    config_path = ROOT / "config.toml"
-    if not config_path.exists():
-        print(f"Error: {config_path} not found")
-        sys.exit(1)
-
-    config = load_config(ROOT)
 
     # --- Security: generate a random session token (in-memory only) ---
     session_token = secrets.token_hex(32)
@@ -114,7 +119,6 @@ def main():
     mcp_bridge.agents = app_agents
 
     # Enable cursor and role persistence across restarts
-    data_dir = ROOT / config.get("server", {}).get("data_dir", "./data")
     mcp_bridge.initialize_registration_storage(data_dir, registry, app_agents)
 
     plugins = None

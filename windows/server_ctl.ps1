@@ -69,11 +69,11 @@ function Start-Server {
         Write-Host 'Installing dependencies from requirements.txt...'
         & $venvPy -m pip install -r requirements.txt; if ($LASTEXITCODE -ne 0) { Write-Error "pip install failed."; exit 5 }
     }
-    $logDir = Join-Path $root 'data'
-    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $logDir = & $venvPy -c "from pathlib import Path; from config_loader import load_config; print(Path(load_config()['server'].get('data_dir', './data')).resolve())" | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or -not $logDir) { Write-Error "Could not resolve the configured data directory."; exit 5 }
     $stdoutPath = Join-Path $logDir 'server-startup.stdout.log'
     $stderrPath = Join-Path $logDir 'server-startup.stderr.log'
-    $p = Start-Process -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -FilePath $venvPy -ArgumentList ('"' + (Join-Path $root 'run.py') + '"') -WorkingDirectory $root -WindowStyle Hidden -PassThru
+    $p = Start-Process -FilePath $venvPy -ArgumentList ('"' + (Join-Path $root 'run.py') + '" --capture-server-output split') -WorkingDirectory $root -WindowStyle Hidden -PassThru
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
         if ($p.HasExited) {

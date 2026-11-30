@@ -36,6 +36,7 @@ from session_engine import SessionEngine
 from plugin_host import ASSET_PREFIX
 from operator_auth import verify_operator
 from readiness import WEB_READY_PATH, is_loopback_request
+from rotation import CHECK_INTERVAL, TEAM_OUTPUT, RotationLimits, maintain, missing_record
 import idle_shutdown
 from subprocess_helpers import git_probe as _git_probe
 
@@ -635,6 +636,15 @@ def configure(cfg: dict, session_token: str = ""):
 
     jobs = JobStore(str(jobs_path), history_next_id=store.next_job_id_from_history, message_store=store)
     jobs.on_change(_on_job_change)
+    limits = RotationLimits.from_config(cfg)
+    message_store, job_store = store, jobs
+    data_path = Path(data_dir).resolve()
+    legacy_team_log = Path(__file__).resolve().parent / TEAM_OUTPUT
+
+    def rotate_data():
+        maintain(data_path, message_store, job_store, limits, legacy_team_log=legacy_team_log)
+
+    rotate_data()
 
     schedules = ScheduleStore(str(Path(data_dir) / "schedules.json"))
     schedules.on_change(_on_schedule_change)
@@ -687,11 +697,11 @@ def configure(cfg: dict, session_token: str = ""):
         router.max_hops = room_settings["max_agent_hops"]
 
     idle = idle_shutdown.from_config(cfg)
-    threading.Thread(target=_background_checks, args=(Path(data_dir), idle), daemon=True).start()
+    threading.Thread(target=_background_checks, args=(data_path, idle, rotate_data), daemon=True).start()
     threading.Thread(target=_schedule_runner, daemon=True).start()
 
 
-def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None) -> None:
+def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None, rotate_data) -> None:
     """Watch wrapper recovery, agent presence, and idle shutdown."""
     import mcp_bridge
 
@@ -700,9 +710,13 @@ def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None) 
 
     _known_active = set()
     _known_needs: set[str] = set()
+    next_rotation = time.monotonic() + CHECK_INTERVAL
 
     while True:
         time.sleep(3)
+        if time.monotonic() >= next_rotation:
+            rotate_data()
+            next_rotation = time.monotonic() + CHECK_INTERVAL
         # Recovery flags
         try:
             for flag in data_dir.glob("*_recovered"):
@@ -2195,6 +2209,16 @@ async def get_messages(since_id: int = 0, limit: int = 50, channel: str = ""):
     return store.get_recent(limit, channel=ch)
 
 
+def _missing_message(msg_id, fallback="message not found"):
+    return JSONResponse({"error": missing_record(store, "Message", msg_id, fallback)}, status_code=404)
+
+
+@app.get("/api/messages/{msg_id}")
+async def get_message(msg_id: int):
+    message = store.get_by_id(msg_id)
+    return message if message is not None else _missing_message(msg_id)
+
+
 @app.post("/api/send")
 async def api_send(request: Request):
     """REST endpoint for API agents to send messages without WebSocket.
@@ -2359,7 +2383,7 @@ async def demote_proposal(msg_id: int):
     """Demote a proposal-style message back to a regular chat message."""
     msg = store.get_by_id(msg_id)
     if not msg:
-        return JSONResponse({"error": "message not found"}, status_code=404)
+        return _missing_message(msg_id)
     msg_type = msg.get("type")
     if msg_type not in {"job_proposal", "session_draft"}:
         return JSONResponse({"error": "not a proposal"}, status_code=400)
@@ -2463,6 +2487,8 @@ async def resolve_decision(msg_id: int, request: Request):
                     except OSError as exc:
                         store._save_message(position, previous)
                         raise OSError(exc.errno, f"Could not save decision: {exc}", str(store._path.resolve())) from exc
+    if error == ("message not found", 404):
+        return _missing_message(msg_id)
     if error:
         return JSONResponse({"error": error[0]}, status_code=error[1])
     # Post the chosen answer as a regular chat message tagged @sender
@@ -2490,7 +2516,7 @@ async def resolve_rule_proposal(msg_id: int, request: Request):
     """Activate or dismiss a rule proposal."""
     msg = store.get_by_id(msg_id)
     if not msg:
-        return JSONResponse({"error": "message not found"}, status_code=404)
+        return _missing_message(msg_id)
     if msg.get("type") != "rule_proposal":
         return JSONResponse({"error": "not a rule proposal"}, status_code=400)
     body = await request.json()
@@ -2525,7 +2551,7 @@ async def demote_rule_proposal(msg_id: int):
     """Demote a rule_proposal message back to a regular chat message and delete the rule."""
     msg = store.get_by_id(msg_id)
     if not msg:
-        return JSONResponse({"error": "message not found"}, status_code=404)
+        return _missing_message(msg_id)
     if msg.get("type") != "rule_proposal":
         return JSONResponse({"error": "not a rule proposal"}, status_code=400)
     meta = msg.get("metadata", {})
@@ -2553,7 +2579,7 @@ async def request_job_proposal(request: Request):
     source_id = body.get("source_msg_id")
     source = store.get_by_id(source_id) if type(source_id) is int and source_id >= 0 else None
     if not source:
-        return JSONResponse({"error": "source message not found"}, status_code=404)
+        return _missing_message(source_id, "source message not found")
     channel = source.get("channel", "general")
     prompt = (
         f"use mcp to read #{channel} - you're mentioned, take appropriate action and respond "
@@ -2711,11 +2737,15 @@ async def create_job(request: Request):
     return result
 
 
+def _missing_job(job_id, fallback="not found"):
+    return JSONResponse({"error": missing_record(jobs, "Job", job_id, fallback)}, status_code=404)
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: int):
     job = jobs.get(job_id)
     if job is None:
-        return JSONResponse({"error": "Job not found"}, status_code=404)
+        return _missing_job(job_id, "Job not found")
     return job
 
 
@@ -2732,7 +2762,7 @@ async def update_job(job_id: int, request: Request):
     if "status" in body:
         result = jobs.update_status(job_id, body["status"])
         if result is None:
-            return JSONResponse({"error": "not found or invalid transition"}, status_code=404)
+            return _missing_job(job_id, "not found or invalid transition")
     if "title" in body:
         result = jobs.update_title(job_id, body["title"])
     if "assignee" in body:
@@ -2740,7 +2770,7 @@ async def update_job(job_id: int, request: Request):
     if "waiting_on" in body:
         result = jobs.update_waiting_on(job_id, waiting_on)
     if result is None:
-        return JSONResponse({"error": "not found or invalid"}, status_code=404)
+        return _missing_job(job_id, "not found or invalid")
     return result
 
 
@@ -2810,7 +2840,7 @@ async def get_job_messages(job_id: int):
     """Get all messages in a job."""
     msgs = jobs.get_messages(job_id)
     if msgs is None:
-        return JSONResponse({"error": "not found"}, status_code=404)
+        return _missing_job(job_id)
     return msgs
 
 
@@ -2827,7 +2857,7 @@ async def post_job_message(job_id: int, request: Request):
     msg = jobs.add_message(job_id, sender, text,
                            attachments=attachments, msg_type=msg_type)
     if msg is None:
-        return JSONResponse({"error": "job not found"}, status_code=404)
+        return _missing_job(job_id, "job not found")
 
     # Route @mentions in job messages to agents (with job_id context)
     job = jobs.get(job_id)
@@ -2861,7 +2891,7 @@ async def delete_job_message(job_id: int, msg_id: int):
     """Soft-delete a message in a job thread."""
     result = jobs.delete_message(job_id, msg_id)
     if result is None:
-        return JSONResponse({"error": "not found"}, status_code=404)
+        return _missing_job(job_id)
     return {"ok": True, **result}
 
 
@@ -2870,19 +2900,15 @@ async def resolve_job_message(job_id: int, msg_index: int, request: Request):
     """Resolve a suggestion message (accept/dismiss)."""
     body = await request.json()
     resolution = body.get("resolution", "dismissed")
-    job = jobs.get(job_id)
-    if not job:
-        return JSONResponse({"error": "not found"}, status_code=404)
-    msgs = job.get("messages", [])
-    if msg_index < 0 or msg_index >= len(msgs):
+    try:
+        result = jobs.resolve_message(job_id, msg_index, resolution)
+    except IndexError:
         return JSONResponse({"error": "invalid message index"}, status_code=400)
-    msg = msgs[msg_index]
-    msg["resolved"] = resolution
-    jobs._save()
-
-    author_identity = msg.get("sender_identity")
+    if result is None:
+        return _missing_job(job_id)
+    author_identity, channel = result
     if resolution == "accepted" and author_identity:
-        agents.notify_suggestion_accepted(author_identity, job.get("channel", "general"), job_id)
+        agents.notify_suggestion_accepted(author_identity, channel, job_id)
 
     return {"ok": True, "resolution": resolution}
 
@@ -2896,7 +2922,7 @@ async def delete_job(job_id: int, request: Request):
     else:
         result = jobs.update_status(job_id, "archived", cancel=True)
     if result is None:
-        return JSONResponse({"error": "not found"}, status_code=404)
+        return _missing_job(job_id)
     return result
 
 

@@ -29,6 +29,7 @@ INCLUDE_FILES = [
     "readiness.py",
     "registry.py",
     "router.py",
+    "rotation.py",
     "rules.py",
     "run.py",
     "session_engine.py",
