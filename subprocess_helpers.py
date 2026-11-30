@@ -4,4 +4,5 @@ import subprocess
 
 
 def run_hidden(command, **options):
-    return subprocess.run(command, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **options)
+    options.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return subprocess.run(command, **options)
