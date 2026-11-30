@@ -3101,7 +3101,7 @@ async def deregister_agent(name: str, request: Request):
     result = registry.deregister(name)
     if result is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    # Clean up runtime state (presence, activity, cursors, rename chains)
+    # Clear connection state and rename chains after deregistration.
     import mcp_bridge
     mcp_bridge.purge_identity(name)
     registry.clean_renames_for(name)

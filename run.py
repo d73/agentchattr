@@ -115,10 +115,7 @@ def main():
 
     # Enable cursor and role persistence across restarts
     data_dir = ROOT / config.get("server", {}).get("data_dir", "./data")
-    mcp_bridge._CURSORS_FILE = data_dir / "mcp_cursors.json"
-    mcp_bridge._load_cursors()
-    mcp_bridge._ROLES_FILE = data_dir / "roles.json"
-    mcp_bridge._load_roles()
+    mcp_bridge.initialize_registration_storage(data_dir, registry, app_agents)
 
     plugins = None
     if config.get("plugins"):

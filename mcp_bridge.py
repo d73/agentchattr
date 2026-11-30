@@ -514,6 +514,8 @@ def _load_cursors():
         return
     try:
         data = json.loads(_CURSORS_FILE.read_text("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected cursor state object")
         with _cursors_lock:
             _cursors.update(data)
     except Exception:
@@ -528,10 +530,15 @@ def _save_cursors():
         with _cursor_save_lock:
             with _cursors_lock:
                 snapshot = json.dumps(_cursors)
-            _CURSORS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(_CURSORS_FILE, snapshot)
+            _write_cursors(snapshot)
     except OSError:
         log.warning("Failed to save cursor state to %s", _CURSORS_FILE, exc_info=True)
+
+
+def _write_cursors(snapshot: str):
+    if _CURSORS_FILE is not None:
+        _CURSORS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(_CURSORS_FILE, snapshot)
 
 
 def _load_roles():
@@ -540,7 +547,10 @@ def _load_roles():
     if _ROLES_FILE is None or not _ROLES_FILE.exists():
         return
     try:
-        _roles = json.loads(_ROLES_FILE.read_text("utf-8"))
+        roles = json.loads(_ROLES_FILE.read_text("utf-8"))
+        if not isinstance(roles, dict):
+            raise ValueError("Expected role state object")
+        _roles = roles
     except Exception:
         log.warning("Failed to load roles from %s", _ROLES_FILE)
 
@@ -573,6 +583,59 @@ def get_role(name: str) -> str:
 def get_all_roles() -> dict[str, str]:
     """All active roles."""
     return dict(_roles)
+
+
+def initialize_registration_storage(data_dir: Path, registry, agents):
+    """Load registration-owned stores, then prune once before MCP starts."""
+    global _CURSORS_FILE, _ROLES_FILE
+    _CURSORS_FILE = data_dir / "mcp_cursors.json"
+    _ROLES_FILE = data_dir / "roles.json"
+    _load_cursors()
+    _load_roles()
+    if registry.recovered_on_load:
+        log.warning("Skipped registration data cleanup because the registry recovered from corruption")
+        return
+    if not registry.has_persisted_snapshot and any(
+        path.exists() for path in (_CURSORS_FILE, _ROLES_FILE, data_dir / "identity_triggers")
+    ):
+        log.warning("Skipped registration data cleanup because the registry is missing")
+        return
+
+    def prune(retired_ids=None, retired_names=None):
+        agents.prune_identity_triggers(retired_ids)
+        _prune_registration_state(registry.get_known_names, retired_names)
+
+    prune()
+    registry.on_retirement(prune)
+
+
+def _prune_registration_state(get_known_names, retired_names: set[str] | None):
+    roles_removed = cursors_removed = 0
+    try:
+        with _roles_lock:
+            candidate_names = _roles.keys() if retired_names is None else retired_names
+            stale = candidate_names - get_known_names()
+            roles = {name: role for name, role in _roles.items() if name not in stale}
+            if len(roles) != len(_roles):
+                roles_removed = len(_roles) - len(roles)
+                _commit_roles(roles)
+    except OSError:
+        roles_removed = 0
+        log.warning("Could not persist stale role cleanup")
+    try:
+        with _cursor_save_lock, _cursors_lock:
+            candidate_names = _cursors.keys() if retired_names is None else retired_names
+            stale = _cursors.keys() & (candidate_names - get_known_names())
+            if stale:
+                snapshot = {name: cursor for name, cursor in _cursors.items() if name not in stale}
+                _write_cursors(json.dumps(snapshot))
+                for name in stale:
+                    del _cursors[name]
+                cursors_removed = len(stale)
+    except OSError:
+        log.warning("Could not persist stale cursor cleanup")
+    if roles_removed or cursors_removed:
+        log.info("Removed %d stale role entries and %d stale cursor entries", roles_removed, cursors_removed)
 
 
 def migrate_identity(old_name: str, new_name: str):
@@ -609,7 +672,7 @@ def migrate_identity(old_name: str, new_name: str):
 
 
 def purge_identity(name: str, *, require_unregistered: bool = False) -> bool:
-    """Clear runtime state, optionally skipping names that have returned to the registry."""
+    """Clear connection state, optionally skipping names that have already reconnected."""
     with _presence_lock:
         if require_unregistered and registry and registry.is_registered(name):
             return False
@@ -618,20 +681,9 @@ def purge_identity(name: str, *, require_unregistered: bool = False) -> bool:
         _activity_known.pop(name, None)
         _activity_ts.pop(name, None)
         _needs_input_ts.pop(name, None)
-    with _cursors_lock:
-        _cursors.pop(name, None)
     with _last_read_lock:
         _last_read_channel.pop(name, None)
         _last_read_job_id.pop(name, None)
-    try:
-        with _roles_lock:
-            if name in _roles:
-                roles = dict(_roles)
-                del roles[name]
-                _commit_roles(roles)
-    except OSError:
-        log.exception("Failed to persist role removal for %s", name)
-    _save_cursors()
     return True
 
 
@@ -660,10 +712,12 @@ def migrate_cursors_delete(channel: str):
     _save_cursors()
 
 
-def _update_cursor(sender: str, msgs: list[dict], channel: str | None):
+def _update_cursor(sender: str, msgs: list[dict], channel: str | None, authenticated: dict | None = None):
     if sender and msgs:
         ch_key = channel if channel else "__all__"
         with _cursors_lock:
+            if authenticated and not registry.is_known_identity(authenticated["identity_id"], name=sender):
+                return
             agent_cursors = _cursors.setdefault(sender, {})
             last_id = msgs[-1]["id"]
             agent_cursors[ch_key] = max(last_id, agent_cursors.get(ch_key, last_id))
@@ -790,7 +844,7 @@ def chat_read(
     serialized = _serialize_messages(msgs, has_more=has_more)
     _record_mention_delivery(authenticated, msgs)
     if not since_id:
-        _update_cursor(sender, msgs, ch)
+        _update_cursor(sender, msgs, ch, authenticated)
 
     # Escalating empty-read hints to discourage polling loops
     if not serialized and sender:
@@ -835,7 +889,7 @@ def chat_resync(
         return err
     ch = channel if channel else None
     msgs = store.get_recent(limit, channel=ch)
-    _update_cursor(sender, msgs, ch)
+    _update_cursor(sender, msgs, ch, authenticated)
     serialized = _serialize_messages(msgs)
     _record_mention_delivery(authenticated, msgs)
     return serialized
@@ -1036,6 +1090,8 @@ def chat_claim(sender: str, name: str = "", ctx: Context | None = None) -> str:
         return f"Error: {result}"
     # Touch presence with the CONFIRMED name (may differ from sender)
     confirmed = result["name"]
+    if confirmed != inst["name"]:
+        migrate_identity(inst["name"], confirmed)
     _touch_presence(confirmed)
     return json.dumps({"confirmed_name": confirmed, "label": result.get("label", ""), "base": result.get("base", "")})
 
