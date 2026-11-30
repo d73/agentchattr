@@ -14,15 +14,13 @@ function setup(saved, username = 'Derek') {
     const writes = [];
     const bubbles = [];
     const events = {};
-    const choices = ['off', 'highlight'].map(value => ({
-        value, checked: false, addEventListener(type, fn) { this[type] = fn; },
-    }));
+    const select = { value: '', addEventListener(type, fn) { this[type] = fn; } };
     const window = { username };
     const document = {
         documentElement: { dataset: {} },
         addEventListener: (type, fn) => { events[type] = fn; },
-        querySelector: selector => choices.find(choice => selector.endsWith(`[value="${choice.value}"]`)),
-        querySelectorAll: selector => selector.startsWith('input') ? choices : bubbles,
+        getElementById: id => id === 'setting-mention-alerts' ? select : null,
+        querySelectorAll: () => bubbles,
         createElement: () => ({ setAttribute(name, value) { this[name] = value; } }),
     };
     const context = vm.createContext({ window, document, username, localStorage: {
@@ -33,7 +31,7 @@ function setup(saved, username = 'Derek') {
     events.DOMContentLoaded();
     const api = window.MentionAlerts;
     return {
-        choices,
+        select,
         writes,
         mode: () => document.documentElement.dataset.mentionAlerts,
         rename(name) {
@@ -63,10 +61,12 @@ test('loads legacy and current modes without writing and persists only new choic
     ]) {
         const state = setup(stored);
         assert.equal(state.mode(), mode);
-        assert.equal(state.choices.find(choice => choice.value === mode).checked, true);
+        assert.equal(state.select.value, mode);
         assert.deepEqual(state.writes, []);
-        state.choices[0].change();
-        state.choices[1].change();
+        state.select.value = 'off';
+        state.select.change();
+        state.select.value = 'highlight';
+        state.select.change();
         assert.equal(state.mode(), 'highlight');
         assert.deepEqual(state.writes, [
             ['agentchattr-mention-alerts', 'off'], ['agentchattr-mention-alerts', 'highlight'],

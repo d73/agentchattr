@@ -11,12 +11,6 @@
         if (['browser', 'sound', 'highlight'].includes(saved)) mode = 'highlight';
     } catch (_) { /* private storage */ }
 
-    function applyMode() {
-        document.documentElement.dataset.mentionAlerts = mode;
-        const choice = document.querySelector(`input[name="mention-alerts"][value="${mode}"]`);
-        if (choice) choice.checked = true;
-    }
-
     function classify(bubble, candidate) {
         const { header, message } = candidate;
         const name = String(window.username || '').toLowerCase();
@@ -56,13 +50,14 @@
 
     window.MentionAlerts = { decorate, usernameChanged };
     document.addEventListener('DOMContentLoaded', () => {
-        document.querySelectorAll('input[name="mention-alerts"]').forEach(choice => {
-            choice.addEventListener('change', () => {
-                mode = choice.value;
-                try { localStorage.setItem(key, mode); } catch (_) { /* private storage */ }
-                applyMode();
-            });
+        document.documentElement.dataset.mentionAlerts = mode;
+        const select = document.getElementById('setting-mention-alerts');
+        if (!select) return;
+        select.value = mode;
+        select.addEventListener('change', () => {
+            mode = select.value;
+            document.documentElement.dataset.mentionAlerts = mode;
+            try { localStorage.setItem(key, mode); } catch (_) { /* private storage */ }
         });
-        applyMode();
     });
 })();

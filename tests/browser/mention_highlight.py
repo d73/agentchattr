@@ -69,9 +69,7 @@ def check_highlights(page, url, screenshots):
     before_title = page.title()
     settings_toggle = page.locator("#settings-toggle")
     jobs_toggle = page.locator("#jobs-toggle")
-    mention = page.get_by_role("radiogroup", name="Mention alerts")
-    off = mention.get_by_role("radio", name="Off")
-    highlight = mention.get_by_role("radio", name="Highlight")
+    mention = page.get_by_role("combobox", name="Mention alerts")
     chat = page.locator("#message-1 .chat-bubble")
     job_bubble = page.locator("#jobs-conv-messages .job-msg[data-msg-id='10']")
 
@@ -89,18 +87,35 @@ def check_highlights(page, url, screenshots):
     def badge(container):
         return container.get_by_role("img", name="Directly mentions you")
 
+    def expect_mode(mode):
+        expect(mention).to_have_value(mode)
+        expect(root).to_have_attribute("data-mention-alerts", mode)
+        assert storage() == mode
+
+    def dimensions(bubble):
+        return bubble.evaluate("el => { const {width, height} = el.getBoundingClientRect(); return [width, height]; }")
+
     open_settings()
-    expect(highlight).to_be_checked()
-    expect(highlight).to_be_enabled()
+    expect(mention).to_have_value("highlight")
+    expect(mention).to_be_enabled()
+    assert mention.locator("option").all_text_contents() == ["Off", "Highlight"]
+    expect(mention).to_have_attribute("title", "Highlight messages that directly mention you. This setting is saved in this browser.")
+    expect(page.get_by_text("Highlight messages that directly mention you.", exact=False)).to_have_count(0)
     assert storage() == "browser"
     expect(badge(chat)).to_be_visible()
     for id_ in (2, 3, 4):
         expect(page.locator(f"#message-{id_} .direct-mention-badge")).to_have_count(0)
 
-    off.check()
-    expect(root).to_have_attribute("data-mention-alerts", "off")
+    mention.press("Home")
+    expect_mode("off")
     expect(badge(chat)).to_be_hidden()
-    assert storage() == "off"
+    settings_toggle.click()
+    open_settings()
+    expect_mode("off")
+    page.reload()
+    page.wait_for_function("soundEnabled")
+    open_settings()
+    expect_mode("off")
     open_job()
     expect(job_bubble).to_be_visible()
     expect(badge(job_bubble)).to_be_hidden()
@@ -115,17 +130,21 @@ def check_highlights(page, url, screenshots):
     expect(badge(live_job)).to_be_hidden()
     assert len(page.evaluate("sounds")) == 2
 
+    main_live = page.locator("#message-5 .chat-bubble")
+    mentions = (chat, main_live, job_bubble, live_job)
+    before = [dimensions(bubble) for bubble in mentions]
     open_settings()
-    highlight.check()
-    expect(root).to_have_attribute("data-mention-alerts", "highlight")
+    mention.press("End")
+    expect_mode("highlight")
     expect(badge(chat)).to_have_attribute("title", "Directly mentions you")
     expect(badge(page.locator("#message-5"))).to_be_visible()
-    assert storage() == "highlight"
-    expect(job_bubble.locator(".direct-mention-badge")).to_have_css("display", "grid")
-    expect(live_job.locator(".direct-mention-badge")).to_have_css("display", "grid")
+    settings_toggle.click()
+    open_settings()
+    expect_mode("highlight")
     open_job()
     expect(badge(job_bubble)).to_be_visible()
     expect(badge(live_job)).to_be_visible()
+    assert [dimensions(bubble) for bubble in mentions] == before
 
     send("message", message(6, "Main chat with Highlight enabled: @Derek"))
     expect(badge(page.locator("#message-6"))).to_be_visible()
@@ -140,15 +159,22 @@ def check_highlights(page, url, screenshots):
     assert page.evaluate("notificationCalls") == 0
     assert page.title() == before_title
 
-    if screenshots:
-        for theme in ("dark", "light"):
-            send("settings", {"theme_mode": theme})
-            expect(root).to_have_attribute("data-theme", theme)
-            expect(chat).to_have_css("border-left-width", "4px")
-            expect(job_bubble).to_have_css("border-left-width", "4px")
-            page.screenshot(path=screenshots / f"mention-bubbles-{theme}.png", animations="disabled")
+    for theme, accent in (("dark", "rgb(245, 158, 11)"), ("light", "rgb(217, 119, 6)")):
+        send("settings", {"theme_mode": theme})
+        expect(root).to_have_attribute("data-theme", theme)
+        shadow = f"{accent} 0px 0px 0px 1.5px inset"
+        for bubble in (chat, main_live):
+            expect(bubble).to_have_css("box-shadow", shadow)
+        for bubble in (job_bubble, live_job):
+            assert bubble.evaluate("el => getComputedStyle(el, '::before').boxShadow") == shadow
+        expect(page.locator("#message-2 .chat-bubble")).to_have_css("box-shadow", "none")
+        ordinary_job = page.locator("#jobs-conv-messages .job-msg[data-msg-id='11']")
+        assert ordinary_job.evaluate("el => getComputedStyle(el, '::before').content") == "none"
+        if screenshots:
+            job_bubble.hover()
+            page.screenshot(path=screenshots / f"mention-bubbles-{theme}.png", animations="disabled", scale="css")
             open_settings()
-            page.screenshot(path=screenshots / f"mention-settings-{theme}.png", animations="disabled")
+            page.screenshot(path=screenshots / f"mention-settings-{theme}.png", animations="disabled", scale="css")
             open_job()
 
     send("settings", {"username": "Reviewer"})
@@ -161,9 +187,8 @@ def check_highlights(page, url, screenshots):
     page.reload()
     page.wait_for_function("soundEnabled")
     open_settings()
-    expect(highlight).to_be_checked()
+    expect_mode("highlight")
     expect(badge(chat)).to_be_visible()
-    assert storage() == "highlight"
     assert page.evaluate("sounds") == []
     assert page.evaluate("notificationCalls") == 0
     assert not errors, errors

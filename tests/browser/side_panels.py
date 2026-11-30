@@ -117,9 +117,10 @@ def check_panels(page, url, screenshots):
     expect(settings.get_by_role("button", name="Import history")).to_be_visible()
     alerts.locator("summary").click()
     expect(settings.get_by_role("group", name="Per-agent sounds").get_by_label("Codex sound")).to_be_visible()
-    mention_alerts = alerts.get_by_role("radiogroup", name="Mention alerts")
-    expect(mention_alerts.get_by_role("radio", name="Off")).to_be_checked()
-    expect(mention_alerts.get_by_role("radio", name="Highlight")).to_be_enabled()
+    mention_alerts = alerts.get_by_role("combobox", name="Mention alerts")
+    expect(mention_alerts).to_have_value("off")
+    expect(mention_alerts).to_be_enabled()
+    assert mention_alerts.locator("option").all_text_contents() == ["Off", "Highlight"]
     attention_sound = alerts.get_by_role("combobox", name="Needs attention sound")
     assert attention_sound.locator("option").all_text_contents()[:2] == ["Use Default", "Use agent's sound"]
     expect(attention_sound).to_have_value("")
