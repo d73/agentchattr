@@ -18,7 +18,7 @@
             }
         } catch {}
     </script>
-    <link rel="stylesheet" href="/static/style.css?v=281">
+    <link rel="stylesheet" href="/static/style.css?v=282">
     <link rel="stylesheet" href="/static/sessions.css?v=225">
     <link rel="stylesheet" href="/static/jobs.css?v=237">
     <link rel="icon" href="/static/favicon.ico">
@@ -393,13 +393,12 @@
                                 <label for="setting-attention-sound">Needs attention sound</label>
                                 <select id="setting-attention-sound" title="Sound played when an agent's pill starts needing you (synced across browsers)"></select>
                             </div>
-                            <div class="settings-field mention-alerts-field">
-                                <span id="mention-alerts-label">Mention alerts</span>
-                                <div class="mention-alerts-choices" role="radiogroup" aria-labelledby="mention-alerts-label" aria-describedby="mention-alerts-help">
-                                    <label><input type="radio" name="mention-alerts" value="off" checked><span>Off</span></label>
-                                    <label><input type="radio" name="mention-alerts" value="highlight"><span>Highlight</span></label>
-                                </div>
-                                <small id="mention-alerts-help">Highlight bubbles that directly mention you. Sound and channel attention use separate settings.</small>
+                            <div class="settings-field" title="Highlight messages that directly mention you. This setting is saved in this browser.">
+                                <label for="setting-mention-alerts">Mention alerts</label>
+                                <select id="setting-mention-alerts" title="Highlight messages that directly mention you. This setting is saved in this browser.">
+                                    <option value="off">Off</option>
+                                    <option value="highlight">Highlight</option>
+                                </select>
                             </div>
                             <div class="settings-field">
                                 <div id="sound-settings" role="group" aria-label="Per-agent sounds"></div>
@@ -581,7 +580,7 @@
     <script src="/static/jobs.js?v=241"></script>
     <script src="/static/channels.js?v=228"></script>
     <script src="/static/rules-panel.js?v=228"></script>
-    <script src="/static/mention-alerts.js?v=2"></script>
+    <script src="/static/mention-alerts.js?v=3"></script>
     <script src="/static/channel-attention.js?v=1"></script>
     <script src="/static/horizontal-reorder.js?v=3"></script>
     <script src="/static/header-toolbar.js?v=1"></script>
