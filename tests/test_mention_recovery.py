@@ -65,7 +65,7 @@ class MentionRecoveryTests(unittest.TestCase):
         asyncio.run(app._handle_new_message(decision))
         return decision["id"]
 
-    def exchange(self, attempts=(), ready=False, *, worker=None, identity=None, reserved_id=None):
+    def exchange(self, attempts=(), ready=False, *, worker=None, identity=None, reserved_id=None, include_pending=False):
         worker = worker or self.worker
         request = SimpleNamespace(
             headers={"authorization": f"Bearer {worker['token']}"},
@@ -76,7 +76,9 @@ class MentionRecoveryTests(unittest.TestCase):
                 "reserved_id": reserved_id,
             }}),
         )
-        return asyncio.run(app.heartbeat(worker["name"], request)).get("mention_wake")
+        response = asyncio.run(app.heartbeat(worker["name"], request))
+        wake = response.get("mention_wake")
+        return (wake, response.get("mention_pending", False)) if include_pending else wake
 
     def take(self):
         return take_trigger(self.queue, self.identity)
@@ -202,6 +204,7 @@ class MentionRecoveryTests(unittest.TestCase):
                 second = self.send("@worker second")
             if polls == 8:
                 self.assertEqual(2, len(inputs), "unknown/busy input must suppress recovery")
+                now += 180
                 if pending:
                     reads.extend(self.read(channel="general"))
                 ready = True
@@ -209,7 +212,7 @@ class MentionRecoveryTests(unittest.TestCase):
                 raise StopWatcher
 
         def exchange(_port, _name, _token, identity, attempts, ready, reserved_id):
-            return self.exchange(attempts, ready, identity=identity, reserved_id=reserved_id)
+            return self.exchange(attempts, ready, identity=identity, reserved_id=reserved_id, include_pending=True)
 
         with (
             patch.object(wrapper, "time", SimpleNamespace(sleep=sleep, monotonic=lambda: now)),
@@ -229,6 +232,20 @@ class MentionRecoveryTests(unittest.TestCase):
 
     def test_busy_cli_that_discards_input_gets_one_ready_followup(self):
         self.run_fake_cli(queues_busy_input=False)
+
+    def test_idle_wrapper_without_an_attempt_never_polls_recovery(self):
+        clock = Mock()
+        clock.monotonic.side_effect = range(0, 60, 5)
+        clock.sleep.side_effect = [None] * 9 + [StopWatcher()]
+        with (
+            patch.object(wrapper, "time", clock),
+            patch.object(wrapper, "_exchange_mention_recovery") as exchange,
+            self.assertRaises(StopWatcher),
+        ):
+            wrapper._queue_watcher(lambda: ("worker", self.queue), Mock(),
+                                   get_identity_id_fn=lambda: self.identity,
+                                   get_token_fn=lambda: self.worker["token"], input_ready=lambda: True)
+        exchange.assert_not_called()
 
 
 if __name__ == "__main__":

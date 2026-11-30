@@ -3213,6 +3213,7 @@ async def heartbeat(agent_name: str, request: Request):
                         auth_inst["identity_id"], store.get_by_id,
                         reserved_id=reserved_id if type(reserved_id) is int else None,
                     )
+                resp["mention_pending"] = agents.mentions.has_pending_followup(auth_inst["identity_id"])
             except OSError:
                 log.exception("Could not update mention recovery state")
                 return JSONResponse({"error": "Mention recovery state could not be saved"}, status_code=503)

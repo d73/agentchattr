@@ -572,7 +572,8 @@ def _exchange_mention_recovery(port, name, token, identity, attempts, ready, res
         method="POST", data=body, headers=_auth_headers(token, include_json=True),
     )
     with urllib.request.urlopen(request, timeout=3) as response:
-        return json.loads(response.read()).get("mention_wake")
+        result = json.loads(response.read())
+    return result.get("mention_wake"), result.get("mention_pending") is True
 
 
 def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = False, trigger_flag=None,
@@ -585,6 +586,7 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
     recovery_identity = None
     attempts = {}
     followup = None
+    pending_followup = False
     next_recovery_poll = 0
     last_injection = float("-inf")
     while True:
@@ -597,13 +599,14 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                     recovery_identity = identity_id
                     attempts.clear()
                     followup = None
+                    pending_followup = False
                     next_recovery_poll = 0
                 now = time.monotonic()
                 ready = entry is None and now - last_injection >= 3 and input_ready()
-                if entry is None and now >= next_recovery_poll and (attempts or ready):
+                if entry is None and now >= next_recovery_poll and (attempts or (ready and (pending_followup or followup))):
                     next_recovery_poll = now + 5
                     try:
-                        recovered = _exchange_mention_recovery(
+                        recovered, pending_followup = _exchange_mention_recovery(
                             server_port, name, get_token_fn(), identity_id,
                             list(attempts.values()), ready, followup["message_id"] if followup else None,
                         )

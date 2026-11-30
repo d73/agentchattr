@@ -88,6 +88,13 @@ class MentionRecovery:
                         self._save_locked({**self._pending, key: replace(current, terminal_accepted=accepted)})
                     return
 
+    def has_pending_followup(self, identity: str) -> bool:
+        with self._lock:
+            return any(
+                key[0] == identity and mention.terminal_accepted is not None and not mention.followup_sent
+                for key, mention in self._pending.items()
+            )
+
     def claim(self, identity: str, get_message, *, reserved_id: int | None = None) -> dict | None:
         """Reserve at most one ordinary follow-up for an attempted, unread watermark."""
         with self._lock:
