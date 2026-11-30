@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.routing import APIRoute
 from mcp.server.fastmcp.tools import Tool
 from starlette.routing import Match, compile_path
+from rotation import PLUGIN_OUTPUT, ServerLogStream
 
 
 API_VERSION = 1
@@ -26,14 +27,6 @@ _ASSET_PART = re.compile(r"[A-Za-z0-9_.-]+")
 
 class RegistrationError(ValueError):
     """An actionable registration error whose message is safe to log."""
-
-
-class _PluginFileHandler(logging.FileHandler):
-    def emit(self, record):
-        try:
-            super().emit(record)
-        except OSError:
-            self.handleError(record)
 
 
 @dataclass(frozen=True)
@@ -136,9 +129,9 @@ class PluginRegistration:
 
 class PluginHost:
     def __init__(self, data_dir: Path):
-        self.log_path = data_dir.resolve() / "plugins.log"
+        self.log_path = data_dir.resolve() / PLUGIN_OUTPUT
         self._log = logging.getLogger(f"agentchattr.plugins.{uuid4().hex}")
-        handler = _PluginFileHandler(self.log_path, encoding="utf-8", delay=True)
+        handler = logging.StreamHandler(ServerLogStream(self.log_path))
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         self._log.addHandler(handler)
         self._file_handler = handler

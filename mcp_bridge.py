@@ -17,6 +17,7 @@ from atomic_io import atomic_write_text
 from job_lifecycle import TODO
 from job_reopen import ReopenConflict, delegate_role
 from jobs import job_leader_approval_status
+from rotation import missing_record
 
 from attachment_storage import copy_image_attachment
 
@@ -294,6 +295,9 @@ def chat_send(
 
     job_scope = None
     if job_uid or job_channel:
+        if job is None and job_id:
+            error = missing_record(jobs, "Job", job_id, "the selected Job is outside this sender's scope.")
+            return f"Error: {error}"
         owner = str(job.get("assignee", "") if job else "")
         if (not job or not job_uid or not job_channel or job.get("uid") != job_uid
                 or job.get("channel") != job_channel or job.get("type") != "job"
@@ -312,10 +316,10 @@ def chat_send(
     reply_id = None
     if job_send:
         if jobs.get(job_id) is None:
-            return f"Error: job #{job_id} not found."
+            return "Error: " + missing_record(jobs, "Job", job_id, f"job #{job_id} not found.")
     elif reply_to >= 0:
         if store.get_by_id(reply_to) is None:
-            return f"Message #{reply_to} not found."
+            return missing_record(store, "Message", reply_to)
         reply_id = reply_to
 
     attachments = []
@@ -344,7 +348,7 @@ def chat_send(
         if msg is None:
             if attachment_path is not None:
                 attachment_path.unlink(missing_ok=True)
-            return f"Error: job #{job_id} not found."
+            return "Error: " + missing_record(jobs, "Job", job_id, f"job #{job_id} not found.")
         _touch_presence(sender)
 
         # Route @mentions in job messages to trigger other agents
@@ -760,7 +764,7 @@ def chat_read(
     if job_id and jobs:
         job = jobs.get(job_id)
         if job is None:
-            return f"Error: job #{job_id} not found."
+            return "Error: " + missing_record(jobs, "Job", job_id, f"job #{job_id} not found.")
         msgs = list(job["messages"])
         # Remember so chat_send defaults back to this job thread.
         if sender:
@@ -1194,7 +1198,7 @@ def _assignment_channel(job_id, channel):
         return channel
     job = jobs.get(job_id)
     if job is None:
-        raise ValueError("Job not found.")
+        raise ValueError(missing_record(jobs, "Job", job_id, "Job not found."))
     return job["channel"]
 
 

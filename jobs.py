@@ -7,6 +7,7 @@ from atomic_io import atomic_write_text, write_backup_once
 import time
 import threading
 import uuid
+import zipfile
 from copy import deepcopy
 from itertools import chain
 from pathlib import Path
@@ -16,6 +17,7 @@ from attachment_storage import upload_references
 from job_lifecycle import ACTIVE, CLOSED, LEGACY_STATUS, TODO, core_status
 from job_lifecycle import new_lifecycle, next_lifecycle, read_lifecycle, validate_lifecycle
 from job_reopen import ReopenConflict, create_request, record_decision
+from rotation import DAY, archive_records, archived_attachment_messages, archived_id, recover_rotation
 
 if TYPE_CHECKING:
     from store import MessageStore
@@ -86,6 +88,7 @@ class JobStore:
         self._path = Path(path)
         self._message_store = message_store
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        recover_rotation(self._path, self._path.parent / "archive")
         self._id_path = self._path.with_name(self._path.name + ".next-id")
         self._jobs: list[dict] = []
         self._next_id = 1
@@ -151,10 +154,91 @@ class JobStore:
 
     def _save(self):
         try:
-            records = [{key: value for key, value in job.items() if key != "status"} for job in self._jobs]
-            atomic_write_text(self._path, json.dumps(records, indent=2, ensure_ascii=False) + "\n", "utf-8")
+            atomic_write_text(self._path, self._archive_job_lines(self._jobs))
         except OSError as exc:
             raise OSError(exc.errno, f"Could not save jobs: {exc}", str(self._path.resolve())) from exc
+
+    def archive_for_id(self, job_id):
+        with self._lock:
+            return archived_id(self._path.parent / "archive", "jobs", job_id)
+
+    def resolve_message(self, job_id, index, resolution):
+        with self._lock:
+            job = next((job for job in self._jobs if job["id"] == job_id), None)
+            if job is None:
+                return None
+            messages = job["messages"]
+            if not 0 <= index < len(messages):
+                raise IndexError(index)
+            message = {**messages[index], "resolved": resolution}
+            updated = [*messages]
+            updated[index] = message
+            self._save_job_update_locked(job, {"messages": updated, "updated_at": time.time()})
+            return message.get("sender_identity"), job.get("channel", "general")
+
+    def rotate(self, limits, now):
+        with self._lock:
+            recover_rotation(self._path, self._path.parent / "archive")
+            if not self._path.is_file():
+                return None
+            cutoff = now - limits.max_days * DAY
+            eligible = sorted(
+                (job for job in self._jobs if job["lifecycle"]["core_id"] == CLOSED),
+                key=lambda job: (self._last_update(job) or 0, job["id"]),
+            )
+            archived = [job for job in eligible
+                        if (updated := self._last_update(job)) is not None and updated < cutoff]
+            ids = {job["id"] for job in archived}
+            if self._path.stat().st_size >= limits.max_bytes:
+                # Each indented array entry contributes its bytes and a comma/newline.
+                sizes = {job["id"]: len(self._archive_job_entry(job).encode("utf-8")) + 2
+                         for job in self._jobs if job["id"] not in ids}
+                live_bytes = sum(sizes.values()) + 2 if sizes else 3
+                for job in eligible:
+                    if live_bytes < limits.max_bytes and archived:
+                        break
+                    if job["id"] in sizes:
+                        live_bytes -= sizes[job["id"]]
+                        archived.append(job)
+                        ids.add(job["id"])
+            if not archived:
+                return None
+            live = [job for job in self._jobs if job["id"] not in ids]
+            dates = [updated for job in archived if (updated := self._last_update(job)) is not None]
+            atomic_write_text(self._id_path, str(self._next_id))
+            result = archive_records(
+                self._path, "jobs", dates, ids,
+                lambda: (line.encode("utf-8") for line in self._archive_job_lines(archived)),
+                lambda: self._archive_job_lines(live),
+                lambda: atomic_write_text(self._path, self._archive_job_lines(live)), now,
+            )
+            self._jobs = live
+            return result
+
+    @staticmethod
+    def _last_update(job):
+        for field in ("updated_at", "created_at"):
+            value = job.get(field)
+            if type(value) in (int, float) and 0 < value < 253402300800:
+                return value
+        return None
+
+    @staticmethod
+    def _archive_job_entry(job):
+        record = {key: value for key, value in job.items() if key != "status"}
+        return "\n".join("  " + line for line in json.dumps(record, indent=2, ensure_ascii=False).split("\n"))
+
+    @classmethod
+    def _archive_job_lines(cls, jobs):
+        if not jobs:
+            yield "[]\n"
+            return
+        yield "[\n"
+        yield cls._archive_job_entry(jobs[0])
+        for job in jobs[1:]:
+            yield ",\n"
+            yield cls._archive_job_entry(job)
+        yield "\n]\n"
 
     def _next_sort_order_locked(self, status: str) -> int:
         max_order = 0
@@ -948,10 +1032,18 @@ class JobStore:
 
         job_messages = (msg for job in self._jobs for msg in job.get("messages", ()))
         with self._message_store.locked_attachment_messages() as chat_messages:
-            referenced = {
-                upload[1] for path in set(upload_references(chain(job_messages, chat_messages)))
-                if (upload := resolve_upload(path)) is not None
-            }
+            archived_jobs = archived_attachment_messages(self._path.parent / "archive", "jobs")
+            archived_chat = self._message_store.archived_attachment_messages()
+            try:
+                messages = chain(job_messages, chat_messages, archived_jobs, archived_chat)
+                referenced = {
+                    upload[1] for path in set(upload_references(messages))
+                    if (upload := resolve_upload(path)) is not None
+                }
+            except (AttributeError, EOFError, OSError, KeyError, RuntimeError, TypeError, ValueError,
+                    zipfile.BadZipFile) as exc:
+                log.warning("Retained Job uploads because archive references could not be checked: %s", exc)
+                return
             for candidate, resolved in candidates.items():
                 if resolved not in referenced:
                     try:

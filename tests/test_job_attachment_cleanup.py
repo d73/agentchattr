@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import archive
 from jobs import JobStore
+from rotation import DAY, RotationLimits
 from store import MessageStore
 
 
@@ -80,6 +81,40 @@ class JobAttachmentCleanupTests(unittest.TestCase):
 
         self.assertTrue(chat_shared.exists())
         self.assertTrue(job_shared.exists())
+
+    def test_rotated_chat_and_closed_job_references_keep_shared_uploads(self):
+        chat_shared = self.upload("rotated-chat.png")
+        job_shared = self.upload("rotated-job.png")
+        unique = self.upload("unique.png")
+        local = self.job()
+        target = self.message(local, chat_shared.name, job_shared.name, unique.name)
+        archived = self.job(status="archived")
+        self.message(archived, job_shared.name)
+        with patch("store.time.time", return_value=1_800_000_000):
+            self.chat.add("tester", "old chat", timestamp=1_700_000_000,
+                          attachments=[{"url": f"/uploads/{chat_shared.name}"}])
+        now = self.jobs.get(archived)["updated_at"] + 8 * DAY
+        self.assertIsNotNone(self.chat.rotate(RotationLimits(), now))
+        self.assertIsNotNone(self.jobs.rotate(RotationLimits(), now))
+
+        self.assertIsNotNone(self.jobs.delete_message(local, target["id"]))
+
+        self.assertTrue(chat_shared.exists())
+        self.assertTrue(job_shared.exists())
+        self.assertFalse(unique.exists())
+
+    def test_unreadable_rotation_archive_keeps_uploads(self):
+        upload = self.upload("uncertain.png")
+        local = self.job()
+        target = self.message(local, upload.name)
+        archive_dir = self.root / "data" / "archive"
+        archive_dir.mkdir()
+        (archive_dir / "messages-20200101-20200101-000001.zip").write_bytes(b"broken")
+
+        with self.assertLogs("jobs", "WARNING"):
+            self.assertIsNotNone(self.jobs.delete_message(local, target["id"]))
+
+        self.assertTrue(upload.exists())
 
     def test_save_failure_preserves_upload_and_message_for_retry(self):
         upload = self.upload("retained.png")

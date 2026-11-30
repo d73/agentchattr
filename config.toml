@@ -10,6 +10,12 @@ data_dir = "./data"
 auto_shutdown = true
 idle_shutdown_seconds = 30
 
+# Optional operational retention overrides. Defaults are defined in rotation.py.
+[rotation]
+# max_bytes = 10485760
+# max_days = 7
+# server_retention_days = 30
+
 # Add agents here. Each gets a status pill, @mention routing, and color.
 # "cwd" is the working directory for the agent's terminal session.
 # "command" is the CLI command (must be on PATH).

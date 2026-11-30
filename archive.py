@@ -4,15 +4,14 @@ import hashlib
 import io
 import json
 import re
-import threading
 import time
 import uuid
 import zipfile
+from rotation import history_maintenance_lock as _import_lock
 
 SCHEMA_VERSION = 1
 MAX_IMPORT_SIZE = 50 * 1024 * 1024  # 50MB uncompressed
 
-_import_lock = threading.Lock()
 _CLOCK_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]")
 
 
