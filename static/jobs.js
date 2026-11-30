@@ -1224,6 +1224,30 @@ function cancelDeleteJobMessage(jobId, msgId, event) {
 // Append job message to conversation
 // ---------------------------------------------------------------------------
 
+function renderJobMessageText(msg, assignment) {
+    let recipient = msg.recipient || msg.assignee;
+    if (!recipient && msg.recipient_identity) {
+        if (assignment?.assignee_identity_id === msg.recipient_identity) {
+            recipient = assignment.assignee_name;
+        } else {
+            recipient = Object.keys(window.agentConfig || {}).find(name =>
+                window.agentConfig[name].identity_id === msg.recipient_identity);
+        }
+    }
+
+    const text = msg.text || '';
+    const html = text ? window.renderMarkdown(text) : '';
+    if (!recipient || !/^\w[\w-]*$/.test(recipient)) return html;
+    const leadingMention = text.trimStart().match(/^@(\w[\w-]*)/)?.[1];
+    if (leadingMention?.toLowerCase() === recipient.toLowerCase()) return html;
+
+    // Render the prefix separately so it cannot change a list, code block or heading.
+    const prefix = window.renderMarkdown('@' + recipient);
+    if (!html) return prefix;
+    if (/^\s*<p>/.test(html)) return html.replace(/^(\s*<p>)/, '$1' + prefix + ' ');
+    return prefix + ' ' + html;
+}
+
 function appendJobMessage(msg, container = document.getElementById('jobs-conv-messages')) {
     if (!container || msg?.deleted) return;
 
@@ -1233,6 +1257,8 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
     const senderColor = window.getColor(msg);
     const msgId = Number(msg.id);
     const canDelete = Number.isFinite(msgId);
+    const job = jobsData.find(item => item.id === (msg.job_id ?? activeJobId));
+    const textHtml = renderJobMessageText(msg, job?.assignment);
     const deleteActionHtml = canDelete
         ? `<div class="job-msg-actions"><button class="job-msg-del-btn" onclick="startDeleteJobMessage(${activeJobId}, ${msgId})">DEL</button></div>`
         : '';
@@ -1246,7 +1272,7 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
                 <span class="job-msg-time">${msg.time || ''}</span>
                 ${deleteActionHtml}
             </div>
-            <div class="job-msg-text">${window.renderMarkdown(msg.text)}</div>
+            <div class="job-msg-text">${textHtml}</div>
             <div class="suggestion-actions">${resolved
                 ? `<span class="suggestion-resolved">${window.escapeHtml(resolved)}</span>`
                 : `<button class="suggestion-accept" onclick="acceptSuggestion(${activeJobId}, ${msg.id})">Accept</button><button class="suggestion-dismiss" onclick="dismissSuggestion(${activeJobId}, ${msg.id})">Dismiss</button>`
@@ -1267,7 +1293,7 @@ function appendJobMessage(msg, container = document.getElementById('jobs-conv-me
                 <span class="job-msg-time">${msg.time || ''}</span>
                 ${deleteActionHtml}
             </div>
-            ${msg.text ? `<div class="job-msg-text">${window.renderMarkdown(msg.text)}</div>` : ''}
+            ${textHtml ? `<div class="job-msg-text">${textHtml}</div>` : ''}
             ${attHtml}
         `;
     }

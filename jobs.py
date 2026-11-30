@@ -426,6 +426,7 @@ class JobStore:
         return {"id": len(job["messages"]), "uid": uid, "sender": assignment["assigned_by"],
                 "sender_identity": assignment["assigned_by_identity_id"], "text": text,
                 "time": time.strftime("%H:%M:%S"), "timestamp": time.time(), "attachments": [],
+                "recipient": assignment["assignee_name"],
                 "recipient_identity": assignment["assignee_identity_id"]}
 
     def _save_job_update_locked(self, job, changes):
@@ -712,6 +713,7 @@ class JobStore:
                     sender_identity: str | None = None,
                     recipient_identity: str | None = None,
                     expected_scope: dict | None = None, *,
+                    recipient: str | None = None,
                     archived_resolution: str | None = None,
                     archived_metadata: dict | None = None) -> dict | None:
         """Add a message to a job's conversation. Returns the message."""
@@ -741,6 +743,8 @@ class JobStore:
                         msg["sender_identity"] = sender_identity
                     if recipient_identity:
                         msg["recipient_identity"] = recipient_identity
+                        if recipient:
+                            msg["recipient"] = recipient
                     a["messages"].append(msg)
                     old_updated_at = a["updated_at"]
                     a["updated_at"] = time.time()
