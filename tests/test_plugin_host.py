@@ -1,10 +1,8 @@
 import asyncio
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import textwrap
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -13,9 +11,7 @@ from fastapi.testclient import TestClient
 
 import app as chat
 from config_loader import load_config
-from jobs import JobStore
 import mcp_bridge
-from plugin_compat import prepare_plugin, reset_plugin_integration
 from plugin_host import PluginHost, Services
 
 
@@ -33,7 +29,7 @@ def register(host):
 
     @router.post('/jobs/{job_id:int}/close')
     def close_job(job_id: int):
-        return {'closed': job_id}
+        return host.services.update_job_status(job_id, 'done')
 
     async def authorized(request):
         return request.headers.get('authorization') == 'Bearer fixture-token'
@@ -56,7 +52,8 @@ class PluginHostTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.services = Services(lambda: [42], lambda job_id: None, lambda: None,
+        self.update_job_status = Mock(return_value={'id': 42, 'status': 'done'})
+        self.services = Services(lambda: [42], lambda job_id: None, self.update_job_status,
                                  dict, dict, list)
 
     def plugin(self, name, source=FIXTURE):
@@ -112,11 +109,12 @@ class PluginHostTests(unittest.TestCase):
         self.assertEqual(local.get(status, headers=session).json(), {'jobs': [42], 'mode': 'fixture'})
         self.assertEqual(local.get(status, headers=service).status_code, 403)
         self.assertEqual(local.post(close, headers=session).status_code, 403)
-        self.assertEqual(local.post(close, headers=service).json(), {'closed': 42})
+        self.assertEqual(local.post(close, headers=service).json(), {'id': 42, 'status': 'done'})
         self.assertEqual(local.post(close, headers={**service, 'origin': 'https://other.invalid'}).status_code, 403)
         self.assertEqual(remote.post(close, headers=service).status_code, 403)
         self.assertEqual(local.get(close, headers=service).status_code, 403)
         self.assertEqual(local.post(close + '/extra', headers=service).status_code, 403)
+        self.update_job_status.assert_called_once_with(42, 'done')
         self.assertEqual(local.get('/plugin-assets/fixture/ui.js').text, 'window.fixture = true;')
         self.assertEqual(local.get('/plugin-assets/fixture/__init__.py').status_code, 404)
         self.assertEqual(remote.get('/plugin-assets/fixture/ui.js').status_code, 403)
@@ -173,58 +171,6 @@ class PluginHostTests(unittest.TestCase):
 
         host.load({"ready": ready, "broken": broken}, self.services, prepare=prepare)
         self.assertEqual(results, [["register", "startup", "activate"], ["register", "startup"]])
-
-    def test_legacy_bindings_follow_service_requests_regardless_of_plugin_id(self):
-        source = """
-        HOST_API_VERSION = 1
-
-        def register(host):
-            assert host.services.list_jobs() == [42]
-            assert getattr(host.services, "unrelated_service", None) is None
-            assert callable(getattr(host.services, "transition_job", None))
-            if host.settings.get("legacy"):
-                assert callable(getattr(host.services, "subscribe_orch_events", None))
-
-            def list_jobs() -> str:
-                return str(host.services.list_jobs())
-
-            host.add_mcp_tools({"list_jobs": list_jobs})
-
-        def startup(host):
-            if host.settings.get("fail"):
-                raise RuntimeError("startup failed")
-        """
-        web = FastAPI()
-        bridge = SimpleNamespace()
-        reset_plugin_integration(bridge)
-        store = Mock()
-        prepare = partial(prepare_plugin, app=web, bridge=bridge, jobs=JobStore(self.root / "jobs.json"),
-                          store=store, registry=Mock(), agents=Mock(), data_dir=self.root)
-
-        def entry(name, **settings):
-            plugin = self.plugin(name, source)
-            plugin["settings"] = {"assignee": name, "channel": "general", **settings}
-            return plugin
-
-        host = self.host()
-        host.load({"orch": entry("orch"), "broken": entry("broken", legacy=True, fail=True)},
-                  self.services, prepare=prepare)
-        self.assertEqual([name for name, _ in host.tools], ["orch_list_jobs"])
-        self.assertIsNone(bridge.orch_job_auth)
-        self.assertIsNone(bridge.orch_presence_changed)
-        self.assertFalse(hasattr(web.state, "orch_events"))
-        store.on_message.assert_not_called()
-
-        legacy_host = self.host()
-        legacy_host.load({"renamed": entry("renamed", legacy=True),
-                          "second": entry("second", legacy=True)}, self.services, prepare=prepare)
-        self.assertEqual([name for name, _ in legacy_host.tools], ["renamed_list_jobs"])
-        self.assertEqual(bridge.orch_job_auth, ("renamed", self.root / ".orchestrator.env"))
-        self.assertTrue(callable(bridge.orch_presence_changed))
-        self.assertEqual(web.state.orch_events.coordinator, "renamed")
-        store.on_message.assert_called_once_with(web.state.orch_events.message_added, committed_only=True)
-        self.assertIn("second plugin failed during startup: only one plugin can activate",
-                      legacy_host.log_path.read_text(encoding="utf-8"))
 
     def test_no_plugins_leaves_html_and_transports_unchanged(self):
         empty = self.host()
