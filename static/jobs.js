@@ -23,6 +23,9 @@ let activeJobId = null; // currently viewing job in conversation view
 let jobUnread = {}; // { job_id: unread_message_count }
 let jobReplyTargets = {}; // { job_id: default agent recipient }
 const jobDrafts = new Map();
+const jobScrollPositions = new Map();
+let visibleJobScroll = null;
+let pendingJobMessages = null;
 const jobDraftMentions = new Map(); // range of the mention inserted by a Job pill
 const jobAttachmentDrafts = new Map();
 let jobOpenRequest = 0;
@@ -484,6 +487,7 @@ function showJobsListView(onDone) {
     const listView = document.getElementById('jobs-list-view');
     const convView = document.getElementById('jobs-conversation-view');
     saveJobDraft();
+    saveJobScroll();
     activeJobId = null;
     closeJobMentionMenu();
     updateJobReplyTargetUI();
@@ -1073,11 +1077,86 @@ function renderJobsList() {
 // Job conversation view
 // ---------------------------------------------------------------------------
 
+const JOB_BOTTOM_THRESHOLD = 32;
+
+function readJobScroll(viewport) {
+    const top = viewport.getBoundingClientRect().top;
+    const bottom = top + viewport.clientHeight;
+    const anchor = Array.from(document.getElementById('jobs-conv-message-content').children).find(message => {
+        if (!message.dataset.msgId || message.dataset.removing === '1') return false;
+        const rect = message.getBoundingClientRect();
+        return rect.bottom > top && rect.top < bottom;
+    });
+    return {
+        top: viewport.scrollTop,
+        maxTop: viewport.scrollHeight - viewport.clientHeight,
+        pinned: isJobNearBottom(viewport),
+        anchorId: anchor?.dataset.msgId,
+        offset: anchor ? anchor.getBoundingClientRect().top - top : 0,
+    };
+}
+
+function isJobNearBottom(viewport) {
+    return viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= JOB_BOTTOM_THRESHOLD;
+}
+
+function readJobScrollInput(viewport) {
+    if (!visibleJobScroll || !viewport.clientHeight) return;
+    const maxTop = viewport.scrollHeight - viewport.clientHeight;
+    // Layout can clamp scrollTop before the resize observer runs.
+    if (viewport.scrollTop !== Math.min(visibleJobScroll.top, maxTop)) {
+        visibleJobScroll = readJobScroll(viewport);
+    }
+}
+
+function applyJobScroll(viewport, position) {
+    if (position.pinned) {
+        viewport.scrollTop = viewport.scrollHeight;
+    } else {
+        const anchor = position.anchorId && document.getElementById('jobs-conv-message-content')
+            .querySelector(`[data-msg-id="${CSS.escape(position.anchorId)}"]:not([data-removing="1"])`);
+        viewport.scrollTop = anchor
+            ? viewport.scrollTop + anchor.getBoundingClientRect().top
+                - viewport.getBoundingClientRect().top - position.offset
+            : position.top;
+    }
+    visibleJobScroll = { ...readJobScroll(viewport), pinned: position.pinned };
+}
+
+function saveJobScroll() {
+    if (!visibleJobScroll) return;
+    const viewport = document.getElementById('jobs-conv-messages');
+    if (viewport.clientHeight && !document.querySelector('#jobs-conv-message-content .job-thread-error')) {
+        readJobScrollInput(viewport);
+        const sameExtent = viewport.scrollHeight - viewport.clientHeight === visibleJobScroll.maxTop;
+        jobScrollPositions.set(activeJobId, {
+            ...visibleJobScroll,
+            pinned: visibleJobScroll.pinned || (sameExtent && isJobNearBottom(viewport)),
+        });
+    }
+    visibleJobScroll = null;
+}
+
+function setupJobScroll() {
+    const viewport = document.getElementById('jobs-conv-messages');
+    viewport.addEventListener('scroll', () => readJobScrollInput(viewport));
+    // Images can resize the content, while the composer and panel resize the viewport.
+    const observer = new ResizeObserver(() => {
+        if (visibleJobScroll && viewport.clientHeight) {
+            readJobScrollInput(viewport);
+            applyJobScroll(viewport, visibleJobScroll);
+        }
+    });
+    observer.observe(viewport);
+    observer.observe(document.getElementById('jobs-conv-message-content'));
+}
+
 async function openJobConversation(jobId, mentionTarget = '') {
     const job = jobsData.find(a => a.id === jobId);
     if (!job) return;
     const request = ++jobOpenRequest;
     saveJobDraft();
+    saveJobScroll();
     closeJobMentionMenu();
     activeJobId = jobId;
     markJobRead(jobId);
@@ -1125,11 +1204,13 @@ async function openJobConversation(jobId, mentionTarget = '') {
         messagesContainer.parentNode.insertBefore(briefEl, messagesContainer);
     }
 
-    // Load messages before showing the view
-    const messages = await loadJobMessages(jobId, request);
-    if (activeJobId !== jobId || request !== jobOpenRequest) return;
-    const target = mentionTarget || resolveJobDefaultRecipient(job, messages);
+    document.getElementById('jobs-conv-message-content').replaceChildren();
+    const messages = await loadJobMessages(jobId);
+    if (activeJobId !== jobId || request !== jobOpenRequest
+        || document.getElementById('jobs-panel').classList.contains('hidden')) return;
+    const target = mentionTarget || resolveJobDefaultRecipient(job, messages ?? []);
     if (target) jobReplyTargets[jobId] = target;
+    markJobRead(jobId);
     updateJobReplyTargetUI();
 
     // Switch views — instant swap (animation deferred to future Motion Guard impl)
@@ -1142,23 +1223,39 @@ async function openJobConversation(jobId, mentionTarget = '') {
         setJobInput(jobInput, `@${target} start this job`, true);
     } else {
         resizeJobInput(jobInput);
-        jobInput.focus();
+        jobInput.focus({ preventScroll: true });
         if (mentionTarget) jobInput.setSelectionRange(jobInput.value.length, jobInput.value.length);
     }
+    const viewport = document.getElementById('jobs-conv-messages');
+    const position = messages && jobScrollPositions.get(jobId);
+    applyJobScroll(viewport, position ?? { top: 0, pinned: viewport.scrollHeight === viewport.clientHeight });
 }
 
-async function loadJobMessages(jobId, request = jobOpenRequest) {
-    const container = document.getElementById('jobs-conv-messages');
-    container.innerHTML = '';
+async function loadJobMessages(jobId) {
+    if (activeJobId !== jobId) return null;
+    const container = document.getElementById('jobs-conv-message-content');
+    const pending = { jobId, updates: new Map() };
+    pendingJobMessages = pending;
+    const isCurrent = () => activeJobId === jobId && pendingJobMessages === pending;
 
     try {
         const resp = await fetch(`/api/jobs/${jobId}/messages`, {
             headers: { 'X-Session-Token': window.SESSION_TOKEN }
         });
-        if (!resp.ok) return [];
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const msgs = await resp.json();
-        if (activeJobId !== jobId || request !== jobOpenRequest) return [];
-        const visibleMsgs = msgs.filter(msg => !msg?.deleted);
+        if (!isCurrent()) return null;
+        const messages = new Map(msgs.map(msg => [String(msg.id), msg]));
+        for (const [id, update] of pending.updates) {
+            if (update) messages.set(id, update);
+            else messages.delete(id);
+        }
+        const currentMessages = [...messages.values()];
+        const visibleMsgs = currentMessages.filter(msg => !msg?.deleted);
+        const viewport = document.getElementById('jobs-conv-messages');
+        readJobScrollInput(viewport);
+        const position = visibleJobScroll;
+        container.replaceChildren();
 
         if (visibleMsgs.length === 0) {
             // Only show empty state if there's no brief card either
@@ -1167,7 +1264,6 @@ async function loadJobMessages(jobId, request = jobOpenRequest) {
             if (!hasBrief) {
                 container.innerHTML = '<div class="jobs-empty job-thread-empty">No messages yet. Start the conversation!</div>';
             }
-            return msgs;
         }
 
         // Render all messages in the scrollable area
@@ -1175,13 +1271,15 @@ async function loadJobMessages(jobId, request = jobOpenRequest) {
             appendJobMessage(msg, container);
         }
 
-        container.scrollTop = container.scrollHeight;
-        return msgs;
+        if (position) applyJobScroll(viewport, position);
+        return currentMessages;
     } catch (e) {
-        if (activeJobId === jobId && request === jobOpenRequest) {
-            container.innerHTML = '<div class="jobs-empty">Failed to load messages.</div>';
+        if (isCurrent() && !visibleJobScroll) {
+            container.innerHTML = '<div class="jobs-empty job-thread-error">Failed to load messages.</div>';
         }
-        return [];
+        return null;
+    } finally {
+        if (pendingJobMessages === pending) pendingJobMessages = null;
     }
 }
 
@@ -1313,7 +1411,7 @@ function renderJobMessageText(msg, assignment) {
     return prefix + ' ' + html;
 }
 
-function appendJobMessage(msg, container = document.getElementById('jobs-conv-messages')) {
+function appendJobMessage(msg, container = document.getElementById('jobs-conv-message-content')) {
     if (!container || msg?.deleted) return;
 
     const div = document.createElement('div');
@@ -1734,6 +1832,9 @@ function handleJobEvent(action, data) {
             if (!job.messages) job.messages = [];
             job.messages.push(data.message);
         }
+        if (pendingJobMessages?.jobId === data.job_id) {
+            pendingJobMessages.updates.set(String(data.message.id), data.message);
+        }
         const panel = document.getElementById('jobs-panel');
         const convView = document.getElementById('jobs-conversation-view');
         const isViewingThis = Boolean(
@@ -1741,7 +1842,8 @@ function handleJobEvent(action, data) {
             !panel.classList.contains('hidden') &&
             convView &&
             !convView.classList.contains('hidden') &&
-            activeJobId === data.job_id
+            activeJobId === data.job_id &&
+            visibleJobScroll
         );
         const sender = (data.message && data.message.sender) ? String(data.message.sender) : '';
         const isSelfMessage = sender.toLowerCase() === window.username.toLowerCase();
@@ -1762,9 +1864,11 @@ function handleJobEvent(action, data) {
 
         // If we're viewing this job, append the message. Otherwise count unread.
         if (isViewingThis) {
+            const viewport = document.getElementById('jobs-conv-messages');
+            readJobScrollInput(viewport);
+            document.querySelector('#jobs-conv-message-content :is(.job-thread-empty, .job-thread-error)')?.remove();
             appendJobMessage(data.message);
-            const container = document.getElementById('jobs-conv-messages');
-            if (container) container.scrollTop = container.scrollHeight;
+            applyJobScroll(viewport, visibleJobScroll);
             markJobRead(data.job_id);
         } else if (!isSelfMessage) {
             jobUnread[data.job_id] = (jobUnread[data.job_id] || 0) + 1;
@@ -1775,6 +1879,9 @@ function handleJobEvent(action, data) {
         }
     } else if (action === 'message_delete') {
         // data = { job_id, message_id }
+        if (pendingJobMessages?.jobId === data.job_id) {
+            pendingJobMessages.updates.set(String(data.message_id), null);
+        }
         const job = jobsData.find(a => a.id === data.job_id);
         if (job && Array.isArray(job.messages)) {
             const hit = job.messages.find(m => Number(m.id) === Number(data.message_id));
@@ -1813,9 +1920,7 @@ function handleJobEvent(action, data) {
                 }
             }
         });
-        if (activeJobId === data.id) {
-            showJobsListView();
-        }
+        forgetDeletedJobScroll(data.id);
         jobDrafts.delete(data.id);
         jobDraftMentions.delete(data.id);
         jobAttachmentDrafts.delete(data.id);
@@ -2076,7 +2181,7 @@ async function acceptSuggestion(jobId, msgIndex) {
             body: JSON.stringify({ resolution: 'accepted' }),
         });
         // Reload conversation to reflect change
-        await loadJobMessages(jobId);
+        if (activeJobId === jobId && visibleJobScroll) await loadJobMessages(jobId);
     } catch (e) {
         console.error('Failed to accept suggestion:', e);
     }
@@ -2089,7 +2194,7 @@ async function dismissSuggestion(jobId, msgIndex) {
             headers: { 'Content-Type': 'application/json', 'X-Session-Token': window.SESSION_TOKEN },
             body: JSON.stringify({ resolution: 'dismissed' }),
         });
-        await loadJobMessages(jobId);
+        if (activeJobId === jobId && visibleJobScroll) await loadJobMessages(jobId);
     } catch (e) {
         console.error('Failed to dismiss suggestion:', e);
     }
@@ -2108,15 +2213,22 @@ async function confirmDeleteJobPermanent() {
     if (!jobId) return;
     closeDeleteJobModal();
     try {
-        await fetch(`/api/jobs/${jobId}?permanent=true`, {
+        const response = await fetch(`/api/jobs/${jobId}?permanent=true`, {
             method: 'DELETE',
             headers: { 'X-Session-Token': window.SESSION_TOKEN },
         });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        forgetDeletedJobScroll(jobId);
         jobsData = jobsData.filter(a => a.id !== jobId);
         renderJobsList();
     } catch (e) {
         console.error('Failed to delete job:', e);
     }
+}
+
+function forgetDeletedJobScroll(jobId) {
+    if (activeJobId === jobId) showJobsListView();
+    jobScrollPositions.delete(jobId);
 }
 
 // ---------------------------------------------------------------------------
@@ -2201,7 +2313,10 @@ async function deleteArchiveIds(ids, trashZone) {
     if (deletedIds.length > 0) {
         const deletedSet = new Set(deletedIds);
         jobsData = jobsData.filter(a => !deletedSet.has(Number(a.id)));
-        for (const id of deletedIds) delete jobUnread[id];
+        for (const id of deletedIds) {
+            forgetDeletedJobScroll(id);
+            delete jobUnread[id];
+        }
         renderJobsList();
         animateJobListReflow(prevTops);
         updateJobsBadge();
@@ -2470,6 +2585,11 @@ function selectJobMention(name) {
 
 Hub.on('jobs', function (event) {
     jobsData = event.data || [];
+    const extantIds = new Set(jobsData.map(job => job.id));
+    if (activeJobId !== null && !extantIds.has(activeJobId)) forgetDeletedJobScroll(activeJobId);
+    for (const id of jobScrollPositions.keys()) {
+        if (!extantIds.has(id)) jobScrollPositions.delete(id);
+    }
     syncJobUnreadCache();
     updateJobsBadge();
     renderJobsList();
@@ -2489,6 +2609,7 @@ function _jobsInit() {
     setupJobsInput();
     setupJobMentions();
     setupJobReopen();
+    setupJobScroll();
 }
 
 // ---------------------------------------------------------------------------
@@ -2526,4 +2647,4 @@ window.renderJobsList = renderJobsList;
 window.markJobRead = markJobRead;
 window.handleJobEvent = handleJobEvent;
 
-window.Jobs = { init: _jobsInit, handleEscape: handleJobEscape };
+window.Jobs = { init: _jobsInit, handleEscape: handleJobEscape, saveScroll: saveJobScroll };
