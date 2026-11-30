@@ -1,14 +1,14 @@
 import asyncio
+import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import app
 import archive
-import mcp_bridge
 from jobs import JobStore
 from store import MessageStore
 
@@ -22,7 +22,7 @@ class JobLifecycleTests(unittest.TestCase):
     def create(self, **fields):
         return self.jobs.create("Work", "job", "general", "operator", **fields)
 
-    def emit(self, job, event, *, actor_kind="orch", operation_id=None, **details):
+    def emit(self, job, event, *, actor_kind="human", operation_id=None, **details):
         return self.jobs.transition_job(
             job["id"], event, actor=f"verified-{actor_kind}", actor_kind=actor_kind,
             expected_uid=job["uid"], expected_version=job["lifecycle"]["version"],
@@ -85,32 +85,51 @@ class JobLifecycleTests(unittest.TestCase):
             JobStore(self.path)
         self.assertEqual(self.path.read_text(encoding="utf-8"), original)
 
-    def test_orch_planning_revisions_and_completion(self):
-        job = self.create(assignee="verified-orch")
-        self.assertIsNone(self.emit(job, "start"))
-        job = self.emit(job, "attach")
-        self.assertEqual(job["lifecycle"]["stage_id"], "orch.drafting")
-        self.assertIsNone(self.jobs.update_status(job["id"], "done"))
-        job = self.emit(self.emit(job, "submit_brief"), "approve_brief")
-        replanned = self.emit(job, "change_scope")
-        self.assertEqual(replanned["lifecycle"]["stage_id"], "orch.drafting")
-        self.assertIsNone(self.emit(replanned, "plan_ready"))
-        job = self.emit(self.emit(replanned, "submit_brief"), "approve_brief")
-        job = self.emit(job, "plan_ready")
-        self.assertEqual(job["status"], "open")
-        self.assertEqual(self.emit(job, "revise_plan")["lifecycle"]["stage_id"], "orch.planning")
-        job = self.emit(self.jobs.get(job["id"]), "plan_ready")
-        job = self.emit(job, "change_scope")
-        self.assertEqual(job["lifecycle"]["stage_id"], "orch.drafting")
-        for event in ("submit_brief", "approve_brief", "plan_ready", "start", "pr_ready"):
-            job = self.emit(job, event)
-        self.assertEqual((job["status"], job["lifecycle"]["stage_id"]), ("done", "orch.in_review"))
-        paused = self.emit(job, "set_flags", flags=["paused"])
-        self.assertEqual(paused["lifecycle"]["stage_id"], "orch.in_review")
-        self.assertEqual(paused["lifecycle"]["flags"], ["paused"])
-        job = self.emit(paused, "complete")
-        self.assertEqual((job["status"], job["lifecycle"]["stage_id"], job["lifecycle"]["close_outcome"]),
-                         ("archived", "orch.done", "completed"))
+    def test_loads_legacy_workflow_job_as_manual_without_rewriting(self):
+        job = self.create(assignee="worker", status="done")
+        metadata = {"legacy_provider": {"event": "message-recorded"}}
+        self.jobs.add_message(job["id"], "worker", "Historical reply", archived_metadata=metadata)
+        records = json.loads(self.path.read_bytes())
+        record = records[0]
+        record["lifecycle"].update(managed_by="legacy-provider", stage_id="legacy.in_progress",
+                                   flags=["attention"], version=9)
+        record["_legacy_provider_state"] = {"dispatch": "retired"}
+        record["lifecycle_events"] = [{"operation_id": "old-operation", "event": "legacy_event"}]
+        original = json.dumps(records).encode()
+        self.path.write_bytes(original)
+
+        restored_jobs = JobStore(self.path)
+        restored = restored_jobs.list_all()[0]
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual((restored["id"], restored["uid"], restored["assignee"], restored["status"]),
+                         (job["id"], job["uid"], "worker", "done"))
+        self.assertEqual(restored["lifecycle"], dict(record["lifecycle"], managed_by="manual", stage_id=None))
+        self.assertNotIn("_legacy_provider_state", restored)
+        self.assertEqual(restored["lifecycle_events"], record["lifecycle_events"])
+        self.assertEqual(restored["messages"], record["messages"])
+        closed = restored_jobs.update_status(job["id"], "archived")
+        self.assertEqual(closed["lifecycle"]["version"], 10)
+        self.assertEqual(closed["lifecycle"]["close_outcome"], "completed")
+
+    def test_legacy_workflow_normalization_still_rejects_invalid_core_flags_and_version(self):
+        self.create()
+        records = json.loads(self.path.read_bytes())
+        state = records[0]["lifecycle"]
+        for changes, error in (
+            ({"core_id": "legacy.invalid"}, "core state"),
+            ({"flags": ["attention", "attention"]}, "flags or version"),
+            ({"flags": ["unknown"]}, "flags or version"),
+            ({"version": True}, "flags or version"),
+            ({"version": -1}, "flags or version"),
+        ):
+            with self.subTest(changes=changes):
+                records[0]["lifecycle"] = dict(state, managed_by="legacy-provider",
+                                               stage_id="legacy.draft", **changes)
+                original = json.dumps(records).encode()
+                self.path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, error):
+                    JobStore(self.path)
+                self.assertEqual(self.path.read_bytes(), original)
 
     def test_reopen_requires_approval_reason_and_exact_version(self):
         job = self.create()
@@ -165,52 +184,51 @@ class JobLifecycleTests(unittest.TestCase):
             self.jobs.delete(first["id"])
             removed = asyncio.run(app.create_job(request))
         self.assertEqual(first, second)
-        self.assertEqual(first["lifecycle"]["stage_id"], "orch.drafting")
+        self.assertIsNone(first["lifecycle"]["stage_id"])
         self.assertEqual(first["proposal_author_identity"], "stable-writer")
         self.assertEqual(first["assignee"], "")
         self.assertEqual(removed.status_code, 409)
         self.assertEqual(self.jobs.list_all(), [])
         self.assertEqual(sum(msg["type"] == "job_created" for msg in messages.get_recent()), 1)
 
-    def test_legacy_job_mcp_scope_accepts_an_active_managed_job(self):
-        job = self.create(assignee="verified-orch")
-        for event in ("attach", "submit_brief", "approve_brief", "plan_ready", "start"):
-            job = self.emit(job, event)
-        credential = "fixture-active-coordinator-token-0001"
-        credentials_path = self.root / "orch-fixture.env"
-        credentials_path.write_text(f"ORCH_CLOSEOUT_TOKEN={credential}\n", encoding="utf-8")
-        ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(
-            headers={"x-orch-job-token": credential}, client=SimpleNamespace(host="127.0.0.1")
-        )))
-        with patch.multiple(mcp_bridge, jobs=self.jobs, registry=None, agents=None,
-                            orch_job_auth=("verified-orch", credentials_path)):
-            result = mcp_bridge.chat_send("verified-orch", "Active update", job_id=job["id"],
-                                          job_uid=job["uid"], job_channel="general", ctx=ctx)
-        self.assertTrue(result.startswith("Sent"), result)
-        with patch.multiple(mcp_bridge, jobs=self.jobs, registry=None, agents=None):
-            header = json.loads(mcp_bridge.chat_read(sender="fixture", job_id=job["id"]))[0]
-        self.assertEqual(header["lifecycle"], job["lifecycle"])
-
     def test_archive_preserves_proposal_and_audit_without_replaying_operations(self):
         source_messages = MessageStore(self.root / "source.jsonl")
         source = source_messages.add("writer", "Proposal", "job_proposal", sender_kind="agent",
                                      sender_identity="writer-id")
+        metadata = {"legacy_provider": {"source_msg_id": source["id"], "event": "decision-recorded"}}
+        decision = source_messages.add("writer", "Recorded decision", "decision", metadata=metadata)
         job = self.create(anchor_msg_id=source["id"], from_proposal=True, proposal_author="writer",
-                          proposal_author_identity="writer-id", assignee="verified-orch")
-        job = self.emit(job, "attach")
+                          proposal_author_identity="writer-id", assignee="worker")
         job = self.emit(job, "cancel")
+        reply = self.jobs.add_message(job["id"], "worker", "Historical reply", sender_identity="sender-id",
+                                      recipient_identity="recipient-id", archived_metadata=metadata)
         blob = archive.build_export(source_messages, self.jobs, None, None)
+        legacy_zip = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(blob)) as current, zipfile.ZipFile(legacy_zip, "w") as legacy:
+            for filename in current.namelist():
+                payload = current.read(filename)
+                if filename == "jobs.json":
+                    jobs = json.loads(payload)
+                    jobs[0]["lifecycle"].update(managed_by="legacy-provider", stage_id="legacy.cancelled")
+                    payload = json.dumps(jobs).encode()
+                legacy.writestr(filename, payload)
+
         target_messages = MessageStore(self.root / "target.jsonl")
         target_messages.add("person", "Already here")
         target_jobs = JobStore(self.root / "target-jobs.json")
-        report = archive.import_archive(blob, target_messages, target_jobs, None, None, ["general"])
+        report = archive.import_archive(legacy_zip.getvalue(), target_messages, target_jobs, None, None, ["general"])
         imported = target_jobs.list_all()[0]
         self.assertEqual(report["sections"]["jobs"]["created"], 1)
         self.assertEqual(imported["uid"], job["uid"])
+        self.assertEqual((imported["status"], imported["assignee"]), ("archived", "worker"))
         self.assertEqual(imported["lifecycle"]["close_outcome"], "cancelled")
         self.assertEqual(imported["lifecycle"]["managed_by"], "manual")
+        self.assertIsNone(imported["lifecycle"]["stage_id"])
         self.assertEqual(imported["lifecycle"]["version"], 0)
         self.assertEqual(imported["proposal_author_identity"], "writer-id")
         self.assertEqual(target_messages.get_by_id(imported["anchor_msg_id"])["uid"], source["uid"])
         self.assertNotIn("lifecycle_events", imported)
         self.assertEqual(imported["imported_lifecycle_events"], job["lifecycle_events"])
+        restored_decision = next(msg for msg in target_messages.get_recent() if msg["uid"] == decision["uid"])
+        self.assertEqual((restored_decision["text"], restored_decision["metadata"]), ("Recorded decision", metadata))
+        self.assertEqual(imported["messages"], [{key: value for key, value in reply.items() if key != "job_id"}])
