@@ -8,12 +8,17 @@ import time
 import threading
 import uuid
 from copy import deepcopy
+from itertools import chain
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
+from attachment_storage import upload_references
 from job_lifecycle import ACTIVE, CLOSED, LEGACY_STATUS, TODO, core_status
 from job_lifecycle import new_lifecycle, next_lifecycle, read_lifecycle, validate_lifecycle
 from job_reopen import ReopenConflict, create_request, record_decision
+
+if TYPE_CHECKING:
+    from store import MessageStore
 
 log = logging.getLogger(__name__)
 
@@ -76,8 +81,10 @@ def _waiting_on_history(job, waiting_on, actor, role, now):
 
 
 class JobStore:
-    def __init__(self, path: str, *, history_next_id: Callable[[], int] | None = None):
+    def __init__(self, path: str, *, history_next_id: Callable[[], int] | None = None,
+                 message_store: "MessageStore | None" = None):
         self._path = Path(path)
+        self._message_store = message_store
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._id_path = self._path.with_name(self._path.name + ".next-id")
         self._jobs: list[dict] = []
@@ -903,6 +910,55 @@ class JobStore:
                     return list(a["messages"])
             return None
 
+    def _remove_unreferenced_uploads_locked(self, removed_messages):
+        """Collect uploads after persisting deletion, with Jobs locked before chat."""
+        removed_paths = dict.fromkeys(upload_references(removed_messages))
+        if not removed_paths or self._message_store is None:
+            return
+
+        try:
+            root = self._message_store.upload_dir.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("Could not resolve upload directory for Job attachment cleanup: %s", exc)
+            return
+
+        def resolve_upload(relative_path):
+            relative = Path(relative_path)
+            if relative.anchor or ":" in relative_path:
+                return None
+            candidate = root / relative
+            try:
+                resolved = candidate.resolve()
+                if resolved != root and resolved.is_relative_to(root):
+                    return candidate, resolved
+            except (OSError, RuntimeError, ValueError):
+                pass
+            return None
+
+        candidates = {}
+        for relative_path in removed_paths:
+            upload = resolve_upload(relative_path)
+            if upload is None:
+                log.warning("Refused to delete unsafe Job attachment path %r", relative_path)
+            else:
+                candidate, resolved = upload
+                candidates[candidate] = resolved
+        if not candidates:
+            return
+
+        job_messages = (msg for job in self._jobs for msg in job.get("messages", ()))
+        with self._message_store.locked_attachment_messages() as chat_messages:
+            referenced = {
+                upload[1] for path in set(upload_references(chain(job_messages, chat_messages)))
+                if (upload := resolve_upload(path)) is not None
+            }
+            for candidate, resolved in candidates.items():
+                if resolved not in referenced:
+                    try:
+                        candidate.unlink(missing_ok=True)
+                    except OSError as exc:
+                        log.warning("Could not delete Job attachment %s: %s", candidate.name, exc.strerror or type(exc).__name__)
+
     def delete_message(self, job_id: int, msg_id: int) -> dict | None:
         """Soft-delete a message from a job conversation by message id."""
         with self._lock:
@@ -921,15 +977,14 @@ class JobStore:
                         break
                 if hit is None:
                     return None
-                _, msg = hit
+                index, msg = hit
                 if msg.get("deleted"):
                     return {"job_id": job_id, "message_id": msg_id}
-                msg["deleted"] = True
-                msg["text"] = ""
-                msg["attachments"] = []
-                msg["updated_at"] = time.time()
-                a["updated_at"] = time.time()
-                self._save()
+                now = time.time()
+                updated_messages = list(msgs)
+                updated_messages[index] = {**msg, "deleted": True, "text": "", "attachments": [], "updated_at": now}
+                self._save_job_update_locked(a, {"messages": updated_messages, "updated_at": now})
+                self._remove_unreferenced_uploads_locked([msg])
                 payload = {"job_id": job_id, "message_id": msg_id}
                 break
             else:
@@ -952,6 +1007,7 @@ class JobStore:
                     except OSError:
                         self._jobs.insert(i, removed)
                         raise
+                    self._remove_unreferenced_uploads_locked(removed.get("messages", ()))
                     result = self._snapshot(removed)
                     break
             else:
