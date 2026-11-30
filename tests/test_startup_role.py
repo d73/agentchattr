@@ -89,3 +89,26 @@ class StartupRoleTests(unittest.IsolatedAsyncioTestCase):
         status, _ = await self.register(role="Team Lead")
         self.assertEqual(status, 200)
         self.assertEqual(self.settings["custom_roles"], [f"Custom {n}" for n in range(1, 20)] + ["Team Lead"])
+
+    async def test_startup_color_is_normalized_and_does_not_write_picker_preferences(self):
+        self.settings["agent_colors"] = {"c1": "#ff0000"}
+        status, named = await self.register(name="c1", role="Worker", color="#0022AF")
+        self.assertEqual((status, named["role"], named["color"]), (200, "Worker", "#0022af"))
+        self.assertEqual(self.registry.get_agent_config()["c1"]["color"], "#0022af")
+        self.assertEqual(self.settings["agent_colors"], {"c1": "#ff0000"})
+
+        self.registry.deregister("c1")
+        status, fresh = await self.register(name="c1", color="#0000ff")
+        self.assertEqual((status, fresh["color"]), (200, "#0000ff"))
+
+        self.registry.deregister("c1")
+        status, omitted = await self.register(name="c1")
+        self.assertEqual((status, omitted["color"]), (200, "#888"))
+
+    async def test_invalid_color_does_not_allocate_identity_or_save_role(self):
+        for invalid in ("#abc", "#00112g", "blue", "＃001122", "#001１２２", None, 42):
+            with self.subTest(invalid=invalid):
+                status, _ = await self.register(name="c1", role="Worker", color=invalid)
+                self.assertEqual(status, 400)
+        self.assertEqual(self.registry.get_all_names(), [])
+        self.assertFalse(self.roles_file.exists())

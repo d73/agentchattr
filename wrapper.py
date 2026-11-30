@@ -20,6 +20,7 @@ How it works:
 
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -33,6 +34,18 @@ from role_labels import validate_role_label
 ROOT = Path(__file__).parent
 
 SERVER_NAME = "agentchattr"
+STARTUP_COLORS = {
+    "black": "#000000",
+    "blue": "#0000ff",
+    "cyan": "#00ffff",
+    "green": "#008000",
+    "magenta": "#ff00ff",
+    "orange": "#ffa500",
+    "purple": "#800080",
+    "red": "#ff0000",
+    "white": "#ffffff",
+    "yellow": "#ffff00",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +410,8 @@ class NameInUseError(RuntimeError):
 
 
 def _register_instance(server_port: int, base: str, label: str | None = None,
-                       name: str | None = None, *, role: str | None = None) -> dict:
+                       name: str | None = None, *, role: str | None = None,
+                       color: str | None = None) -> dict:
     import urllib.error
     import urllib.request
 
@@ -411,6 +425,8 @@ def _register_instance(server_port: int, base: str, label: str | None = None,
         registration["name"] = name
     if role is not None:
         registration["role"] = role
+    if color is not None:
+        registration["color"] = color
     if os.environ.get("TERMGRID_BRIDGE_PORT") or os.environ.get("TERMGRID_BRIDGE_TOKEN"):
         # Mark activity unknown before registration makes the instance visible.
         registration["activity_known"] = False
@@ -437,6 +453,8 @@ def _register_instance(server_port: int, base: str, label: str | None = None,
         error = "Server did not assign the requested name"
     elif role is not None and result.get("role") != role:
         error = "Server did not apply the requested startup role"
+    elif color is not None and result.get("color") != color:
+        error = "Server did not apply the requested startup color"
     if error:
         # An older server may ignore registration fields it does not know.
         try:
@@ -450,13 +468,13 @@ def _register_instance(server_port: int, base: str, label: str | None = None,
     return result
 
 
-def _register_at_startup(server_port, base, label, name, timeout=40, *, role=None):
+def _register_at_startup(server_port, base, label, name, timeout=40, *, role=None, color=None):
     """Allow window-close grace, forced shutdown, and the identity lease to expire."""
     deadline = time.monotonic() + timeout
     announced = False
     while True:
         try:
-            return _register_instance(server_port, base, label, name, role=role)
+            return _register_instance(server_port, base, label, name, role=role, color=color)
         except NameInUseError:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -634,12 +652,30 @@ def _parse_wrapper_args(agent_names, argv=None):
         except ValueError as exc:
             raise argparse.ArgumentTypeError(str(exc)) from exc
 
+    def startup_color(value):
+        value = value.lower()
+        if value in STARTUP_COLORS:
+            return STARTUP_COLORS[value]
+        if re.fullmatch(r"hex:[0-9a-f]{6}", value):
+            return "#" + value[4:]
+        if re.fullmatch(r"rgb:[0-9]+-[0-9]+-[0-9]+", value):
+            channels = [channel.lstrip("0") or "0" for channel in value[4:].split("-")]
+            if all(len(channel) <= 3 and int(channel) <= 255 for channel in channels):
+                return "#" + "".join(f"{int(channel):02x}" for channel in channels)
+        raise argparse.ArgumentTypeError(
+            "use a supported color name, hex:0022af, or rgb:0-34-175 (channels 0–255)"
+        )
+
     parser = argparse.ArgumentParser(description="Agent wrapper with chat auto-trigger")
     parser.add_argument("agent", choices=agent_names, help=f"Agent to wrap ({', '.join(agent_names)})")
     parser.add_argument("--no-restart", action="store_true", help="Do not restart on exit")
     parser.add_argument("--label", type=str, default=None, help="Custom display label")
     parser.add_argument("--name", type=str, default=None, help="Requested name (converted to a lowercase chat ID)")
     parser.add_argument("--role", type=role_label, metavar="ROLE", help="Set the agent's chat role on startup")
+    parser.add_argument(
+        "--color", type=startup_color, metavar="COLOR",
+        help=f"Set the startup color: {', '.join(STARTUP_COLORS)} (case-insensitive), hex:0022af, or rgb:0-34-175",
+    )
     # Per-project isolation flags (must match the server's flags so wrappers
     # launched separately connect to the right instance). Values are consumed
     # by apply_cli_overrides() above; listing here so --help shows them.
@@ -693,7 +729,9 @@ def main():
     needs_proxy = inject_mode in ("proxy_flag", "")
 
     try:
-        registration = _register_at_startup(server_port, agent, args.label, args.name, role=args.role)
+        registration = _register_at_startup(
+            server_port, agent, args.label, args.name, role=args.role, color=args.color,
+        )
     except Exception as exc:
         print(f"  Registration failed ({exc}).")
         print("  Wrapper cannot continue without a registered identity.")
@@ -855,7 +893,10 @@ def main():
             except urllib.error.HTTPError as exc:
                 if exc.code == 409:
                     try:
-                        replacement = _register_instance(server_port, agent, args.label, current_name if args.name else None)
+                        replacement = _register_instance(
+                            server_port, agent, args.label, current_name if args.name else None,
+                            color=args.color,
+                        )
                         set_runtime_identity(replacement["name"], replacement["token"],
                                              replacement.get("identity_id", ""))
                         _notify_recovery(data_dir, replacement["name"])

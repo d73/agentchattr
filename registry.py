@@ -42,6 +42,11 @@ class Instance:
     state: str = "pending"   # "pending" | "active"
     registered_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.monotonic)
+    startup_color: str | None = None
+
+    @property
+    def display_color(self) -> str:
+        return self.startup_color or self.color
 
 
 class RuntimeRegistry:
@@ -229,7 +234,8 @@ class RuntimeRegistry:
 
     # --- Registration ---
 
-    def register(self, base: str, label: str | None = None, requested_name: str | None = None) -> dict | None:
+    def register(self, base: str, label: str | None = None, requested_name: str | None = None,
+                 *, startup_color: str | None = None) -> dict | None:
         """Register a new instance of `base`. Returns slot info or None if unknown base.
 
         Primary names never change just because another instance joins or leaves.
@@ -313,7 +319,7 @@ class RuntimeRegistry:
             # not block on a manual confirmation step.
             state = "active"
             inst = Instance(name=name, base=base, slot=slot, label=lbl, color=color, state=state,
-                            last_seen=now)
+                            last_seen=now, startup_color=startup_color)
             self._instances[name] = inst
             # Fresh registration supersedes reclaimable
             # identities sharing those names/(base, slot) coordinates — including custom
@@ -483,7 +489,7 @@ class RuntimeRegistry:
         """Public roster keyed by chat ID, including the stable identity used in messages."""
         with self._lock:
             return {
-                n: {"color": i.color, "label": i.label, "base": i.base, "state": i.state,
+                n: {"color": i.display_color, "label": i.label, "base": i.base, "state": i.state,
                     "identity_id": i.identity_id}
                 for n, i in self._instances.items()
             }
@@ -673,7 +679,7 @@ def _inst_dict(inst: Instance, include_token: bool = False) -> dict:
     d = {
         "identity_id": inst.identity_id,
         "name": inst.name, "base": inst.base, "slot": inst.slot,
-        "label": inst.label, "color": inst.color, "state": inst.state,
+        "label": inst.label, "color": inst.display_color, "state": inst.state,
         "epoch": inst.epoch,
         "registered_at": inst.registered_at,
     }
@@ -684,11 +690,14 @@ def _inst_dict(inst: Instance, include_token: bool = False) -> dict:
 
 def _inst_full(inst: Instance) -> dict:
     """Full serialization incl. token + identity, for persistence/reclaim."""
-    return {
+    data = {
         "name": inst.name, "base": inst.base, "slot": inst.slot, "label": inst.label,
         "color": inst.color, "identity_id": inst.identity_id, "token": inst.token,
         "epoch": inst.epoch, "state": inst.state, "registered_at": inst.registered_at,
     }
+    if inst.startup_color is not None:
+        data["startup_color"] = inst.startup_color
+    return data
 
 
 def _inst_from_dict(d: dict) -> Instance:
@@ -697,6 +706,7 @@ def _inst_from_dict(d: dict) -> Instance:
         color=d["color"], identity_id=d.get("identity_id", uuid.uuid4().hex),
         token=d["token"], epoch=int(d.get("epoch", 1)), state=d.get("state", "active"),
         registered_at=float(d.get("registered_at", time.time())),
+        startup_color=d.get("startup_color"),
     )
 
 

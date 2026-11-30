@@ -2973,11 +2973,19 @@ async def register_agent(request: Request):
             role = validate_role_label(body["role"])
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+    color = body.get("color")
+    if "color" in body:
+        if not isinstance(color, str) or not _HEX_COLOR_RE.fullmatch(color):
+            return JSONResponse({"error": "color must be # followed by six hex digits"}, status_code=400)
+        color = color.lower()
     if isinstance(body.get("name"), str) and body["name"].lower() == room_settings.get("username", "user").lower():
         return JSONResponse({"error": "That name is reserved for the human user"}, status_code=409)
     try:
-        result = (registry.register(base, label, body["name"]) if "name" in body
-                  else registry.register(base, label))
+        if color is not None:
+            result = registry.register(base, label, body.get("name"), startup_color=color)
+        else:
+            result = (registry.register(base, label, body["name"]) if "name" in body
+                      else registry.register(base, label))
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
     except OSError:
