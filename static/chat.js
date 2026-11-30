@@ -2756,6 +2756,7 @@ function setSidePanelOpen(name, opening) {
     if (!panel) return;
     if (opening) closeSidePanels(name);
     if (!opening && name === 'jobs' && !panel.classList.contains('hidden')) {
+        window.Jobs?.saveScroll?.();
         window.closeJobMentionMenu?.();
     }
     panel.classList.toggle('hidden', !opening);
