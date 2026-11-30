@@ -46,6 +46,7 @@ class JobAssignmentStoreTests(unittest.TestCase):
         assignment_id = job["assignment"]["assignment_id"]
         invitation = job["messages"][0]
         self.assertEqual(invitation["uid"], assignment_id)
+        self.assertEqual(invitation["recipient"], "worker")
         self.assertEqual(invitation["recipient_identity"], "worker-id")
         self.assertEqual(invitation["sender_identity"], "leader-id")
         self.assertEqual(JobStore(self.path).pending_assignment_deliveries(), [
@@ -71,6 +72,7 @@ class JobAssignmentStoreTests(unittest.TestCase):
         self.assertEqual([message["uid"] for message in accepted["messages"]],
                          [assigned["assignment"]["assignment_id"], dispatch])
         self.assertEqual(accepted["messages"][1]["text"], accepted["assignment"]["instructions"])
+        self.assertEqual(accepted["messages"][1]["recipient"], "worker")
         self.assertEqual(accepted["messages"][1]["recipient_identity"], "worker-id")
         self.jobs = JobStore(self.path)
         self.assertEqual(self.jobs.pending_assignment_deliveries(), [])

@@ -21,9 +21,18 @@ def check_reply_target(page, url, screenshot):
     )
     page.route_web_socket(re.compile(r"/ws\?"), lambda _: None)
 
+    messages = [
+        {"id": 1, "sender": "user", "text": "You have been assigned this Job.", "recipient_identity": "c1-id"},
+        {"id": 2, "sender": "user", "text": "Review the changes.", "recipient": "c1"},
+        {"id": 3, "sender": "user", "text": "@C1 Already addressed.", "recipient": "c1"},
+        {"id": 4, "sender": "user", "text": "Unaddressed update."},
+    ]
+
     def api(route):
         if route.request.method == "POST" and route.request.url.endswith("/api/jobs/42/messages"):
             sent.append(route.request.post_data_json["text"])
+        if route.request.method == "GET" and route.request.url.endswith("/api/jobs/42/messages"):
+            return route.fulfill(json=messages)
         route.fulfill(json=[] if route.request.url.endswith(("/messages", "/roles")) else {})
 
     page.route("**/api/**", api)
@@ -35,10 +44,23 @@ def check_reply_target(page, url, screenshot):
             agy: {label: 'Agy', color: '#34d399'},
             unavailable: {label: 'Unavailable', state: 'pending'}
         };
-        Hub.emit('jobs', {data: [{id: 42, title: 'Review', status: 'open', messages: []}]});
+        Hub.emit('jobs', {data: [{id: 42, title: 'Review', status: 'open', messages: [],
+            assignment: {assignee_identity_id: 'c1-id', assignee_name: 'c1'}}]});
     }""")
     page.locator("#jobs-toggle").click()
-    page.locator("#jobs-list").get_by_text("Review", exact=True).click()
+    page.locator('#jobs-list .job-title[title="Review"]').click()
+
+    thread = page.locator("#jobs-conv-messages")
+    expect(thread.locator(".job-msg-text")).to_have_text([
+        "@c1 You have been assigned this Job.", "@c1 Review the changes.",
+        "@C1 Already addressed.", "Unaddressed update.",
+    ])
+    expect(thread.locator(".job-msg-text .mention")).to_have_text(["@c1", "@c1", "@C1"])
+    page.evaluate("""() => Hub.emit('job', {action: 'message', data: {job_id: 42, message: {
+        id: 5, sender: 'user', type: 'suggestion', text: 'Live addressed suggestion.', recipient: 'c1'
+    }}})""")
+    expect(thread.locator('.job-suggestion .job-msg-text')).to_have_text("@c1 Live addressed suggestion.")
+    expect(thread.locator('.job-suggestion .mention')).to_have_text("@c1")
 
     pill = page.locator("#job-reply-target-btn")
     composer = page.locator(".job-message-box")

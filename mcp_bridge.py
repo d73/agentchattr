@@ -337,7 +337,8 @@ def chat_send(
         msg = jobs.add_message(job_id, sender, text, msg_type=msg_type,
                                attachments=attachments or None,
                                sender_identity=sender_identity,
-                               recipient_identity=recipient_identity or None, expected_scope=job_scope)
+                               recipient_identity=recipient_identity or None, expected_scope=job_scope,
+                               recipient=target['name'] if recipient_identity else None)
         if msg is None:
             if attachment_path is not None:
                 attachment_path.unlink(missing_ok=True)

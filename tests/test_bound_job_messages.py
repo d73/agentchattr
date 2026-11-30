@@ -46,6 +46,8 @@ class BoundJobMessageTests(unittest.TestCase):
                                                 recipient=other["name"],
                                                 recipient_identity=other["identity_id"]).startswith("Sent"))
 
+                self.assertEqual(jobs.get_messages(job)[0]["recipient"], other["name"])
+
                 def auth(worker):
                     context = Mock()
                     context.request_context.request.headers = {"authorization": f"Bearer {worker['token']}"}

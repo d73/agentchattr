@@ -246,3 +246,34 @@ test('a stale Reopen click shows feedback inline and does not retry', async () =
     assert.equal(requested.length, 1);
     assert.match(card.children[0].textContent, /stale/);
 });
+
+test('Job message prefixes use recipient metadata without changing Markdown', () => {
+    const mention = '<span class="mention">@c1</span>';
+    const htmlByText = {
+        '@c1': mention,
+        'Plain': 'Plain',
+        '@C1 Already addressed': '<span class="mention">@C1</span> Already addressed',
+        '@c10 Different handle': '<span class="mention">@c10</span> Different handle',
+        'Paragraphs': '<p>First</p><p>Second</p>',
+        '- A list': '<ul><li>A list</li></ul>',
+    };
+    const ctx = vm.createContext({ window: {
+        agentConfig: { c1: { identity_id: 'worker-id' } },
+        renderMarkdown: text => htmlByText[text],
+    } });
+    vm.runInContext(between(jobs, 'function renderJobMessageText', 'function appendJobMessage'), ctx);
+    const render = ctx.renderJobMessageText;
+    assert.equal(render({ text: 'Plain' }), 'Plain');
+    assert.equal(render({ text: 'Plain', recipient: '<bad>' }), 'Plain');
+    assert.equal(render({ text: 'Plain', recipient_identity: 'unknown' }), 'Plain');
+    assert.equal(render({ text: 'Plain', recipient_identity: 'worker-id' }), mention + ' Plain');
+    assert.equal(render({ text: 'Plain', recipient_identity: 'old' }, {
+        assignee_identity_id: 'old', assignee_name: 'c1',
+    }), mention + ' Plain');
+    assert.equal(render({ text: 'Plain', assignee: 'c1' }), mention + ' Plain');
+    assert.equal(render({ text: '@C1 Already addressed', recipient: 'c1' }), htmlByText['@C1 Already addressed']);
+    assert.equal(render({ text: '@c10 Different handle', recipient: 'c1' }), mention + ' ' + htmlByText['@c10 Different handle']);
+    assert.equal(render({ text: 'Paragraphs', recipient: 'c1' }), '<p>' + mention + ' First</p><p>Second</p>');
+    assert.equal(render({ text: '- A list', recipient: 'c1' }), mention + ' ' + htmlByText['- A list']);
+    assert.equal(render({ recipient: 'c1' }), mention);
+});
