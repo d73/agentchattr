@@ -56,6 +56,26 @@ class RoutingRefreshTests(unittest.TestCase):
 
 
 class RouterMentionTests(unittest.TestCase):
+    def test_role_aliases_expand_to_active_members_and_deduplicate(self):
+        roles = {"a": "Leader", "b": "LEADERS", "c": "Worker",
+                 "d": "Red Team", "e": "RED TEAM", "offline": "Red Team", "retired": "Worker"}
+        online = {"a", "b", "c", "d", "e"}
+        router = Router(["a", "b", "c", "d", "e", "offline"], default_mention="all",
+                        online_checker=lambda: online, roles_checker=lambda: roles)
+        self.assertEqual(set(router.parse_mentions("@LEADERS @a @workers")), {"a", "b", "c"})
+        self.assertEqual(set(router.parse_mentions("@Red Team @RED-TEAM")), {"d", "e"})
+        self.assertEqual(set(router.parse_mentions("@all @red-team")), online)
+        self.assertEqual(router.parse_mentions("`@leaders` @red-team-unknown"), [])
+        online.remove("c")
+        self.assertEqual(router.get_targets("@workers check", sender_is_agent=False), [])
+        roles["c"] = "leader"
+        online.add("c")
+        self.assertEqual(set(router.parse_mentions("@leaders")), {"a", "b", "c"})
+
+    def test_exact_agent_handle_wins_over_role_alias(self):
+        router = Router(["reviewer", "c1"], roles_checker=lambda: {"c1": "Reviewer"})
+        self.assertEqual(router.parse_mentions("@reviewer"), ["reviewer"])
+
     def test_one_message_uses_the_same_roster_for_explicit_and_all_mentions(self):
         def online_agents():
             router.update_agents(["new"])
