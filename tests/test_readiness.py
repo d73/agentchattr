@@ -37,23 +37,26 @@ def base_url(port):
     return f"http://127.0.0.1:{port}"
 
 
-class ReadinessTests(unittest.TestCase):
+class LocalServerTestCase(unittest.TestCase):
     def setUp(self):
         self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.client = self.enterContext(httpx.Client(trust_env=False, timeout=5))
 
-    def start_server(self, name, web, http, sse):
+    def start_server(self, name, web, http, sse, *, before_run=""):
         log_path = self.temp / f"{name}.log"
         command = [sys.executable, "-u"]
+        launcher = []
+        bootstrap = ""
         if sys.platform == "win32" and sys.prefix != sys.base_prefix:
             # Launch Python directly so stopping it cannot leave a venv launcher child behind.
-            command = [
-                sys._base_executable, "-u", "-c",
-                "import runpy, site, sys\n"
-                "site.addsitedir(sys.argv[1])\n"
-                "sys.argv = sys.argv[2:]\n"
-                "runpy.run_path(sys.argv[0], run_name='__main__')",
-                sysconfig.get_path("purelib"),
+            command = [sys._base_executable, "-u"]
+            bootstrap = "import site\nsite.addsitedir(sys.argv.pop(1))\n"
+            launcher = [sysconfig.get_path("purelib")]
+        if bootstrap or before_run:
+            command += [
+                "-c", "import runpy, sys\n" + bootstrap
+                + "sys.argv.pop(0)\n" + before_run
+                + "\nrunpy.run_path(sys.argv[0], run_name='__main__')", *launcher,
             ]
         with log_path.open("w", encoding="utf-8") as log:
             process = subprocess.Popen(
@@ -95,6 +98,8 @@ class ReadinessTests(unittest.TestCase):
         self.fail(f"Expected readiness HTTP {status_code}, last response {response}.\n"
                   f"{log_path.read_text(encoding='utf-8', errors='replace')}")
 
+
+class ReadinessTests(LocalServerTestCase):
     def test_ready_with_both_transports_and_loopback_only(self):
         with ExitStack() as stack:
             web, http, sse = [sock.getsockname()[1] for sock in reserve_ports(stack, 3)]

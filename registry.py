@@ -466,9 +466,12 @@ class RuntimeRegistry:
 
     # --- Queries ---
 
-    def get_instance(self, name: str) -> dict | None:
+    def get_instance(self, name: str, *, include_reclaimable: bool = False) -> dict | None:
+        """Look up an exact chat ID, optionally including its offline registration."""
         with self._lock:
             inst = self._instances.get(name)
+            if inst is None and include_reclaimable:
+                inst = self._reclaimable.get(name)
             return _inst_dict(inst) if inst else None
 
     def get_all(self) -> dict[str, dict]:
