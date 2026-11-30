@@ -58,3 +58,38 @@ function Test-InTree([int]$ListenerPid, [int]$LaunchedPid, $ParentOf) {
     }
     return $false
 }
+
+function Get-StartupLogCursor([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    $marker = if ($file) {
+        Get-Item -LiteralPath (Join-Path $file.DirectoryName ('.' + $file.Name + '.started')) -ErrorAction SilentlyContinue
+    }
+    @{
+        Offset = [long]$file.Length
+        Created = $file.CreationTimeUtc
+        Started = $marker.LastWriteTimeUtc
+    }
+}
+
+function Read-StartupLog([string]$Path, $Cursor, [int]$MaxBytes = 4096) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $current = Get-StartupLogCursor $Path
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    try {
+        $length = $stream.Length
+        $offset = if ($current.Created -eq $Cursor.Created -and $current.Started -eq $Cursor.Started -and
+            $length -ge $Cursor.Offset) { $Cursor.Offset } else { 0 }
+        $start = [Math]::Max($offset, $length - $MaxBytes)
+        $count = [int]($length - $start)
+        if ($count -le 0) { return '' }
+        $null = $stream.Seek($start, [IO.SeekOrigin]::Begin)
+        $buffer = New-Object byte[] $count
+        $read = $stream.Read($buffer, 0, $count)
+        $details = [Text.Encoding]::UTF8.GetString($buffer, 0, $read).Trim()
+        if ($start -gt $offset) { $details = "[Earlier startup output omitted]`n$details" }
+        return $details
+    } finally {
+        $stream.Dispose()
+    }
+}

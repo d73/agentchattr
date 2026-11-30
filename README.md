@@ -388,6 +388,10 @@ AgentChattr checks at server startup and once per hour. The `[rotation]` table i
   process is checked again on a later pass. Server-log ZIPs expire after 30 days
   by default. New team logs use the configured data directory, and the previous
   checkout-root team log is eligible for rotation there as well.
+  If Windows startup fails, the launcher reports up to 4 KiB of the current
+  attempt's stderr and gives the log path. If the configuration itself cannot
+  be read, its traceback goes to the environment data-directory override or the
+  checkout's default data directory.
 - Chat moves messages older than the age limit into date-range ZIPs under
   `<data_dir>/archive/`. If the remaining chat still reaches the size limit,
   the oldest remaining messages are archived until the live file is at most

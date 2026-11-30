@@ -249,7 +249,8 @@ def start_team(url, env, commands, *, data_dir=None):
         print(f"Starting agentchattr at {url}...", flush=True)
         log_path = (data_dir if data_dir is not None else ROOT / "data") / TEAM_OUTPUT
         server = subprocess.Popen(
-            [sys.executable, "-u", str(ROOT / "run.py"), "--capture-server-output", "team"],
+            [sys.executable, "-u", str(ROOT / "run.py"), "--capture-server-output", "team",
+             "--startup-error-log", str(log_path)],
             cwd=ROOT, env=env, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
         )
         deadline = time.monotonic() + 30

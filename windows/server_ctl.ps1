@@ -8,10 +8,27 @@ Set-Location $root
 . "$PSScriptRoot\server_ctl_lib.ps1"
 $venvPy = Join-Path $root '.venv\Scripts\python.exe'
 $py = if (Test-Path $venvPy) { $venvPy } else { 'python' }
+$runPath = Join-Path $root 'run.py'
 
-$port = & $py -c "from pathlib import Path; from config_loader import load_config; print(load_config(Path('.'))['server']['port'])"
-if ($LASTEXITCODE -ne 0 -or $port -notmatch '^\d+$') { Write-Error "Could not read server.port. Check $root\config.toml and $root\config.local.toml and the Python error above."; exit 1 }
-$port = [int]$port
+# Malformed config cannot supply a data path. Use the environment override or the
+# checkout default for the probe traceback, before the child can use configured logs.
+$fallbackDir = if ($env:AGENTCHATTR_DATA_DIR) { $env:AGENTCHATTR_DATA_DIR } else { Join-Path $root 'data' }
+$fallbackLog = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+    (Join-Path $fallbackDir 'server-startup.stderr.log'))
+$probeCursor = Get-StartupLogCursor $fallbackLog
+$prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+$probe = & $py $runPath --print-launch-config --startup-error-log $fallbackLog 2>&1
+$probeExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($probeExit -ne 0) {
+    $details = Read-StartupLog $fallbackLog $probeCursor
+    if (-not $details) { $details = $probe | Select-Object -Last 1 }
+    Write-Error "Could not read the server configuration. Details: $details`nError log: $fallbackLog"
+    exit 1
+}
+$launchConfig = $probe | Select-Object -Last 1 | ConvertFrom-Json
+$port = [int]$launchConfig.port
+$logDir = $launchConfig.data_dir
 
 function Get-ServerPid {
     $c = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -69,15 +86,15 @@ function Start-Server {
         Write-Host 'Installing dependencies from requirements.txt...'
         & $venvPy -m pip install -r requirements.txt; if ($LASTEXITCODE -ne 0) { Write-Error "pip install failed."; exit 5 }
     }
-    $logDir = & $venvPy -c "from pathlib import Path; from config_loader import load_config; print(Path(load_config()['server'].get('data_dir', './data')).resolve())" | Select-Object -Last 1
-    if ($LASTEXITCODE -ne 0 -or -not $logDir) { Write-Error "Could not resolve the configured data directory."; exit 5 }
     $stdoutPath = Join-Path $logDir 'server-startup.stdout.log'
     $stderrPath = Join-Path $logDir 'server-startup.stderr.log'
-    $p = Start-Process -FilePath $venvPy -ArgumentList ('"' + (Join-Path $root 'run.py') + '" --capture-server-output split') -WorkingDirectory $root -WindowStyle Hidden -PassThru
+    $stderrCursor = Get-StartupLogCursor $stderrPath
+    $arguments = '"' + $runPath + '" --capture-server-output split --startup-error-log "' + $stderrPath + '"'
+    $p = Start-Process -FilePath $venvPy -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -PassThru
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
         if ($p.HasExited) {
-            $details = if (Test-Path $stderrPath) { (Get-Content -LiteralPath $stderrPath -Raw) } else { '' }
+            $details = Read-StartupLog $stderrPath $stderrCursor
             Write-Error "Server exited during startup (code $($p.ExitCode)). Details: $details`nError log: $stderrPath`nOutput log: $stdoutPath"
             exit 6
         }
