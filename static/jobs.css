@@ -273,6 +273,11 @@
     -webkit-user-drag: none;
 }
 
+.job-title .job-id {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
 .job-msg-count {
     font-size: var(--sb-label-fs);
     color: var(--text-dim);

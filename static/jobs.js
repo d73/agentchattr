@@ -782,10 +782,11 @@ function renderJobsList() {
             const unreadHtml = unread > 0
                 ? `<span class="job-unread-dot" title="Unread messages">${unread > 99 ? '99+' : unread}</span>`
                 : '';
+            const escape = window.escapeHtml;
+            const titleHtml = `<span class="job-title"><span class="job-id">${escape(String(a.id))}: </span>${escape(a.title)}</span>`;
             if (pipelineMode) {
                 card.classList.add('job-pipeline-card');
                 card.classList.toggle('job-card-attention', attention);
-                const escape = window.escapeHtml;
                 const date = new Date(a.created_at * 1000);
                 const time = a.created_at && Number.isFinite(date.getTime())
                     ? `<time datetime="${date.toISOString()}">${escape(date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }))}</time>`
@@ -793,7 +794,7 @@ function renderJobsList() {
                 card.innerHTML = `
                     <div class="job-card-header">
                         ${attention ? '<span class="job-attention-dot" title="Needs your attention"></span>' : ''}
-                        <span class="job-title">${escape(a.title)}</span>
+                        ${titleHtml}
                         <span class="job-stage-badge" data-stage="${group.filter}">${escape(group.label)}</span>
                         ${unreadHtml}
                     </div>
@@ -808,7 +809,7 @@ function renderJobsList() {
                 card.innerHTML = `
                     <div class="job-card-header">
                         <span class="job-status-dot ${a.status}"></span>
-                        <span class="job-title">${window.escapeHtml(a.title)}</span>
+                        ${titleHtml}
                         <span class="job-msg-count">${msgCount > 0 ? msgCount : ''}</span>
                         ${unreadHtml}
                     </div>
