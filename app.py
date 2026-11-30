@@ -35,6 +35,7 @@ from session_engine import SessionEngine
 from plugin_host import ASSET_PREFIX
 from operator_auth import verify_operator
 from readiness import WEB_READY_PATH, is_loopback_request
+from subprocess_helpers import run_hidden
 
 log = logging.getLogger(__name__)
 
@@ -3420,12 +3421,9 @@ def _read_local_version() -> str:
 
 
 def _git_probe(*args: str) -> str:
-    import subprocess
-
-    return subprocess.run(
+    return run_hidden(
         ["git", *args], cwd=Path(__file__).parent,
         capture_output=True, text=True, timeout=5,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout.strip()
 
 

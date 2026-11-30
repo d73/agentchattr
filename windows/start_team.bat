@@ -5,11 +5,8 @@ cd /d "%~dp0.."
 REM Check mode never installs dependencies or starts server/agent sessions.
 if /i "%~1"=="--check" goto check
 
-if not exist ".venv\Scripts\python.exe" (
-    echo Creating virtual environment...
-    python -m venv .venv
-    if errorlevel 1 goto failed
-)
+call "%~dp0launcher.bat" create-venv
+if errorlevel 1 goto failed
 echo Checking agentchattr dependencies...
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto failed
