@@ -23,6 +23,9 @@ load_config = config_loader.load_config
 def isolated_config(root):
     config = load_config(root)
     config["server"].update(host="127.0.0.1", allow_lan=False, auto_shutdown=False)
+    leader_ids = {leader_ids}
+    if leader_ids:
+        config["job_leaders"] = {{"identity_ids": leader_ids}}
     return config
 
 config_loader.load_config = isolated_config
@@ -47,8 +50,8 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
                 sock.getsockname()[1] for sock in reserve_ports(stack, 3)
             ]
 
-    def start_assignment_server(self, *, fail_spool=False):
-        bootstrap = _LOOPBACK_SERVER + (_FAIL_SPOOL if fail_spool else "")
+    def start_assignment_server(self, *, fail_spool=False, leader_ids=()):
+        bootstrap = _LOOPBACK_SERVER.format(leader_ids=list(leader_ids)) + (_FAIL_SPOOL if fail_spool else "")
         server = self.start_server(self.data.name, self.web, self.mcp, self.sse, before_run=bootstrap)
         self.wait_for_readiness(self.web, server, 200)
         return server[0]
@@ -144,6 +147,29 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         self.assertIsNone(self.update_job_in_browser(job_id, {"waiting_on": None})["waiting_on"])
         self.assertIsNone(self.job_request("GET", route)["waiting_on"])
         self.job_request("GET", "/api/jobs/99999", expected=404)
+
+    def test_configured_assigning_leader_updates_waiting_on_and_closes_through_mcp(self):
+        server = self.start_assignment_server()
+        leader = self.register("close-leader")
+        worker = self.register("close-worker")
+        invitation = self.job("job_assign", leader, title="Close fixture", assignee=worker["name"],
+                              instructions="Complete the fixture.")
+        job_id = invitation["job_id"]
+        self.job("job_accept", worker, job_id=job_id, assignment_id=invitation["assignment_id"])
+        self.stop_server(server)
+        self.start_assignment_server(leader_ids=[leader["identity_id"]])
+
+        header = self.job("chat_read", leader, job_id=job_id)[0]
+        route = f"/api/jobs/{job_id}"
+        self.assertEqual(self.job("job_set_waiting_on", leader, job_id=job_id, waiting_on="Derek")["waiting_on"],
+                         "Derek")
+        self.assertEqual(self.job_request("GET", route)["waiting_on"], "Derek")
+        closed = self.job("job_close", leader, job_id=job_id, expected_version=header["lifecycle"]["version"])
+        self.assertEqual((closed["status"], closed["closed_by"]), ("core.closed", leader["name"]))
+        stored = self.job_request("GET", route)
+        self.assertEqual(stored["lifecycle"]["close_outcome"], "completed")
+        self.assertIsNone(stored["waiting_on"])
+        self.assertEqual(stored["messages"][-1]["sender_identity"], leader["identity_id"])
 
     def test_verified_roles_can_assign_but_reused_names_do_not_inherit_authority(self):
         self.start_assignment_server()

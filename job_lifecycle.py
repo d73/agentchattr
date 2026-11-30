@@ -52,8 +52,9 @@ def validate_lifecycle(state):
 
 
 def next_lifecycle(current, event, actor_kind, *, reason=None, flags=None, approved_reopen=False):
-    """Apply one event from a human or a store-verified assignment acceptance."""
-    if actor_kind != "human" and (actor_kind, event) != ("assigned_agent", "start"):
+    """Apply one event from a human or an agent authorized by the Job store."""
+    if actor_kind != "human" and (actor_kind, event) not in (
+            ("assigned_agent", "start"), ("assigning_agent", "complete")):
         return None
     core = current["core_id"]
     updated = dict(current)
