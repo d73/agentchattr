@@ -112,6 +112,21 @@ class RegistrationRetryTests(unittest.TestCase):
             self.assertTrue(release_request.full_url.endswith("/api/deregister/codex"))
             self.assertEqual(release_request.get_header("Authorization"), "Bearer fixture-token")
 
+    def test_color_is_sent_on_startup_and_fresh_registration_only_when_supplied(self):
+        with patch("urllib.request.urlopen") as urlopen:
+            response = urlopen.return_value.__enter__.return_value
+            response.read.return_value = b'{"name":"codex","color":"#0022af","role":"Worker"}'
+            wrapper._register_at_startup(8300, "codex", None, None, role="Worker", color="#0022af")
+            self.assertEqual(json.loads(urlopen.call_args.args[0].data)["role"], "Worker")
+            self.assertEqual(json.loads(urlopen.call_args.args[0].data)["color"], "#0022af")
+
+            wrapper._register_instance(8300, "codex", color="#0022af")
+            self.assertEqual(json.loads(urlopen.call_args.args[0].data)["color"], "#0022af")
+            self.assertNotIn("role", json.loads(urlopen.call_args.args[0].data))
+
+            wrapper._register_instance(8300, "codex")
+            self.assertNotIn("color", json.loads(urlopen.call_args.args[0].data))
+
 
 if __name__ == '__main__':
     unittest.main()

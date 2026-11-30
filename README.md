@@ -18,6 +18,8 @@ To choose the agent's chat identity at startup, run a launcher from a terminal, 
 
 To assign a chat role at wrapper startup, run `windows\start_codex.bat --name c2 --role Worker` or `python wrapper.py codex --name c2 --role Worker`. The server saves the role for the assigned chat ID before the CLI starts, replacing any existing assignment. Role labels can be up to 20 characters on one line. Custom labels appear in the role picker for reuse. You can edit or clear the assignment in the picker at any time, and channel and Job prompts use the current saved role. Launch without `--role` to skip assigning a startup role.
 
+Set an agent's startup color with `--color blue`, `--color hex:0022af`, or `--color rgb:0-34-175`. Supported names are black, blue, cyan, green, magenta, orange, purple, red, white, and yellow. Names are case-insensitive. Hex values require six digits and RGB channels range from 0 to 255. A saved color-picker choice takes precedence. Resetting the picker reveals the startup color. Omit `--color` to use the existing default.
+
 On first launch, the script auto-creates a virtual environment, installs Python dependencies, and configures MCP. Each agent launcher auto-starts the server if one isn't already running, so you can launch in any order. Run multiple launchers for multiple agents — they share the same server.
 
 <details>
