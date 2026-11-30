@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from atomic_io import atomic_write_text, write_backup_once
 import time
 import threading
@@ -20,10 +21,20 @@ MAX_JOB_BODY_LENGTH = 1000
 
 _PUBLIC_JOB_FIELDS = frozenset({
     "id", "uid", "type", "title", "body", "status", "lifecycle", "channel",
-    "created_by", "assignee", "anchor_msg_id", "source_msg_id", "messages",
+    "created_by", "assignee", "waiting_on", "anchor_msg_id", "source_msg_id", "messages",
     "created_at", "updated_at", "sort_order", "proposal_writer", "proposal_author",
     "proposal_author_identity", "lifecycle_events", "imported_lifecycle_events", "reopen_requests", "assignment",
 })
+
+
+def normalize_waiting_on(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?", name):
+            return "Derek" if name == "derek" else name
+    raise ValueError("waiting_on must be an agent chat ID, Derek, or null")
 
 
 class AssignmentConflict(ValueError):
@@ -155,6 +166,7 @@ class JobStore:
     @staticmethod
     def _snapshot(job):
         public = {key: value for key, value in job.items() if key in _PUBLIC_JOB_FIELDS}
+        public.setdefault("waiting_on", None)
         public["lifecycle"] = deepcopy(job["lifecycle"])
         if "lifecycle_events" in job:
             public["lifecycle_events"] = deepcopy(job["lifecycle_events"])
@@ -667,6 +679,27 @@ class JobStore:
                     break
             else:
                 return None
+        self._fire("update", result)
+        return result
+
+    def update_waiting_on(self, job_id: int, waiting_on: str | None, *, agent: dict | None = None) -> dict | None:
+        waiting_on = normalize_waiting_on(waiting_on)
+        with self._lock:
+            job = next((item for item in self._jobs if item["id"] == job_id), None)
+            if job is None:
+                return None
+            if agent is not None:
+                assignment = job.get("assignment") or {}
+                if assignment.get("state") == "accepted" and job["assignee"] == assignment.get("assignee_name"):
+                    assigned = agent["identity_id"] == assignment["assignee_identity_id"]
+                else:
+                    assigned = agent["name"] == job["assignee"]
+                if not assigned or job["lifecycle"]["core_id"] != ACTIVE:
+                    raise ValueError("Only the current assignee of an Active Job can set waiting_on through MCP.")
+            if job.get("waiting_on") == waiting_on:
+                return self._snapshot(job)
+            self._save_job_update_locked(job, {"waiting_on": waiting_on, "updated_at": time.time()})
+            result = self._snapshot(job)
         self._fire("update", result)
         return result
 

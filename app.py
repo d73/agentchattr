@@ -24,7 +24,7 @@ from attachment_storage import DEFAULT_IMAGE_LIMIT_MB, IMAGE_UPLOAD_EXTS, image_
 from store import MessageStore
 from rules import RuleStore
 from summaries import SummaryStore
-from jobs import JobStore
+from jobs import JobStore, normalize_waiting_on
 from job_reopen import ReopenConflict
 from schedules import ScheduleStore, parse_schedule_spec
 from router import Router
@@ -2679,10 +2679,23 @@ async def create_job(request: Request):
     return result
 
 
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: int):
+    job = jobs.get(job_id)
+    if job is None:
+        return JSONResponse({"error": "Job not found"}, status_code=404)
+    return job
+
+
 @app.patch("/api/jobs/{job_id}")
 async def update_job(job_id: int, request: Request):
-    """Update a job's status, title, or assignee."""
+    """Update a job's status, title, assignee, or waiting-on recipient."""
     body = await request.json()
+    if "waiting_on" in body:
+        try:
+            waiting_on = normalize_waiting_on(body["waiting_on"])
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
     result = None
     if "status" in body:
         result = jobs.update_status(job_id, body["status"])
@@ -2692,6 +2705,8 @@ async def update_job(job_id: int, request: Request):
         result = jobs.update_title(job_id, body["title"])
     if "assignee" in body:
         result = jobs.update_assignee(job_id, body["assignee"])
+    if "waiting_on" in body:
+        result = jobs.update_waiting_on(job_id, waiting_on)
     if result is None:
         return JSONResponse({"error": "not found or invalid"}, status_code=404)
     return result

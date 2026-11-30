@@ -19,6 +19,23 @@ class JobStoreTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / "jobs.json"
         self.store = JobStore(str(self.path))
 
+    def test_waiting_on_persists_and_clears_without_rewriting_legacy_jobs(self):
+        job = self.store.create("Example", "job", "general", "derek", status="done")
+        job_id = job["id"]
+        self.assertIsNone(job["waiting_on"])
+        self.assertNotIn("waiting_on", json.loads(self.path.read_bytes())[0])
+        changes = []
+        self.store.on_change(lambda action, row: changes.append((action, row["waiting_on"])))
+        self.assertEqual(self.store.update_waiting_on(job_id, " derek ")["waiting_on"], "Derek")
+        self.assertEqual(JobStore(str(self.path)).get(job_id)["waiting_on"], "Derek")
+        self.store.update_waiting_on(job_id, "Derek")
+        self.assertEqual(changes, [("update", "Derek")])
+        self.assertEqual(self.store.update_waiting_on(job_id, "C2")["waiting_on"], "c2")
+        with self.assertRaises(ValueError):
+            self.store.update_waiting_on(job_id, "@c3")
+        self.assertIsNone(self.store.update_waiting_on(job_id, None)["waiting_on"])
+        self.assertIsNone(JobStore(str(self.path)).list_all()[0]["waiting_on"])
+
     def test_create_applies_defaults_truncation_and_filters(self):
         long_title = "T" * 300
         long_body = "B" * 2000

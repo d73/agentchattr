@@ -19,12 +19,18 @@ def check(page, url, screenshots):
     active = {"id": 2, "uid": "active-job", "title": "Check launch behavior", "channel": "general",
               "status": "open", "body": "Verify the normal launch path.", "messages": []}
     closed = {"id": 3, "uid": "closed-job", "title": "Verify the portable build", "channel": "general",
-              "status": "archived", "messages": [], "lifecycle": {
+              "status": "archived", "messages": [], "waiting_on": "Derek", "lifecycle": {
                   "core_id": "core.closed", "close_outcome": "completed", "version": 7,
               }}
     long_title = "Verify that the title tooltip still shows every word when a job title is truncated in a narrow Jobs panel"
     project = {"id": 39, "uid": "project-job", "title": long_title, "channel": "d8sleep", "status": "open"}
     legacy = {"id": 41, "uid": "legacy-job", "title": "Imported job", "status": "open"}
+    agent_blocked = {"id": 4, "uid": "agent-blocked", "title": "Check process readiness", "channel": "general",
+                     "status": "done", "assignee": "codex", "waiting_on": "claude"}
+    todo = {"id": 5, "uid": "todo-job", "title": "Compare launch options", "channel": "general",
+            "status": "open", "waiting_on": "Derek"}
+    unblocked = {"id": 6, "uid": "unblocked-job", "title": "Read startup logs", "channel": "general",
+                 "status": "done", "assignee": "codex", "waiting_on": None}
     pending_request = {"id": "review-request", "status": "pending", "job_version": 7}
 
     def message(number, text, *, kind="chat", metadata=None, sender="Codex"):
@@ -52,7 +58,7 @@ def check(page, url, screenshots):
     def connect(socket):
         sockets.append(socket)
         send("agents", data={"codex": {"label": "Codex", "base": "codex", "state": "named"}})
-        send("jobs", data=[closed, project, legacy])
+        send("jobs", data=[closed, project, legacy, agent_blocked, todo, unblocked])
         send("history", messages=[source, proposal, historical, ordinary])
         send("history_complete", has_more={})
 
@@ -143,6 +149,20 @@ def check(page, url, screenshots):
     expect(listing.locator('.job-card[data-id="41"] .job-title')).to_have_text("41: Imported job")
     listing.locator(".jobs-group-header.archived").click()
     expect(listing.get_by_role("button", name=closed["title"])).to_be_visible()
+    for job_id in (3, 5, 6):
+        expect(listing.locator(f'.job-card[data-id="{job_id}"] .job-waiting-on')).to_have_count(0)
+    active.update(status="done", assignee="codex", waiting_on="Derek", lifecycle={"core_id": "core.active"})
+    send("job", action="update", data=active)
+    human_pill = listing.locator('.job-card[data-id="2"] .job-assignment-manual + .job-waiting-on-human')
+    agent_pill = listing.locator('.job-card[data-id="4"] .job-assignment-manual + .job-waiting-on-agent')
+    expect(human_pill).to_have_text("Waiting on: Derek")
+    expect(agent_pill).to_have_text("Waiting on: claude")
+    assert human_pill.evaluate("(pill) => getComputedStyle(pill).color") != agent_pill.evaluate(
+        "(pill) => getComputedStyle(pill).color"
+    )
+    capture("jobs-waiting-on", listing)
+    send("job", action="update", data={**active, "waiting_on": None})
+    expect(human_pill).to_have_count(0)
     capture("jobs-list", listing)
     listing.get_by_role("button", name=closed["title"]).click()
     detail.get_by_role("button", name="Request reopen").click()

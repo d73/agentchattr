@@ -68,16 +68,20 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
         return self.post("/api/register", body={"base": "codex", "name": name, "role": role})
 
     def update_job_in_browser(self, job_id, fields):
+        return self.job_request("PATCH", f"/api/jobs/{job_id}", fields)
+
+    def job_request(self, method, route, fields=None, expected=200):
         origin = base_url(self.web)
         page = self.client.get(origin)
         self.assertEqual(page.status_code, 200)
         session = re.search(r'window\.__SESSION_TOKEN__="([^"]+)"', page.text)
         self.assertIsNotNone(session, "The local page did not provide its session credential.")
-        response = self.client.patch(
-            f"{origin}/api/jobs/{job_id}", json=fields,
+        response = self.client.request(
+            method, f"{origin}{route}", json=fields,
             headers={"Origin": origin, "X-Session-Token": session[1]},
         )
-        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
 
     def tool(self, name, agent=None, *, discard_response=False, **arguments):
         async def call():
@@ -116,6 +120,30 @@ class JobAssignmentIntegrationTests(LocalServerTestCase):
                 return
             time.sleep(0.05)
         self.fail(f"Job #{job_id} invitation did not reach the bound worker queue.")
+
+    def test_waiting_on_round_trips_through_rest_and_mcp(self):
+        self.start_assignment_server()
+        creator = self.register("waiting-creator")
+        worker = self.register("waiting-worker")
+        invitation = self.job("job_assign", creator, title="Waiting fixture", assignee=worker["name"],
+                              instructions="Set the waiting-on field.")
+        job_id = invitation["job_id"]
+        route = f"/api/jobs/{job_id}"
+        self.assertIsNone(self.job_request("GET", route)["waiting_on"])
+        self.rejected("job_set_waiting_on", worker, job_id=job_id, waiting_on="Derek")
+        self.job("job_accept", worker, job_id=job_id, assignment_id=invitation["assignment_id"])
+        self.rejected("job_set_waiting_on", creator, job_id=job_id, waiting_on="Derek")
+        self.assertEqual(self.job("job_set_waiting_on", worker, job_id=job_id, waiting_on="derek")["waiting_on"],
+                         "Derek")
+        self.assertEqual(self.job("chat_read", worker, job_id=job_id)[0]["waiting_on"], "Derek")
+        self.assertEqual(self.job_request("GET", "/api/jobs")[0]["waiting_on"], "Derek")
+        self.assertEqual(self.update_job_in_browser(job_id, {"waiting_on": worker["name"]})["waiting_on"],
+                         worker["name"])
+        self.job_request("PATCH", route, {"waiting_on": False, "title": "Ignored"}, expected=400)
+        self.assertEqual(self.job_request("GET", route)["title"], "Waiting fixture")
+        self.assertIsNone(self.update_job_in_browser(job_id, {"waiting_on": None})["waiting_on"])
+        self.assertIsNone(self.job_request("GET", route)["waiting_on"])
+        self.job_request("GET", "/api/jobs/99999", expected=404)
 
     def test_verified_roles_can_assign_but_reused_names_do_not_inherit_authority(self):
         self.start_assignment_server()

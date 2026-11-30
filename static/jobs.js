@@ -131,6 +131,15 @@ function jobAssignmentChips(job, presentation) {
     return visible.join('');
 }
 
+function jobWaitingOnChip(job) {
+    const active = (job.lifecycle?.core_id ?? (job.status === 'done' ? 'core.active' : '')) === 'core.active';
+    if (!active || !job.waiting_on) return '';
+    const human = job.waiting_on === 'Derek';
+    const name = human ? 'Derek' : window.agentConfig?.[job.waiting_on]?.label || job.waiting_on;
+    const kind = human ? 'human' : 'agent';
+    return `<span class="job-assignment job-waiting-on job-waiting-on-${kind}">Waiting on: ${window.escapeHtml(name)}</span>`;
+}
+
 // ---------------------------------------------------------------------------
 // Message Renderers
 // ---------------------------------------------------------------------------
@@ -764,7 +773,7 @@ function renderJobsList() {
             card.className = 'job-card';
             const presentation = presentations.get(a.id);
             const { attention, workflow } = presentation;
-            const assignmentChips = jobAssignmentChips(a, presentation);
+            const assignmentChips = jobAssignmentChips(a, presentation) + jobWaitingOnChip(a);
             const editableOrder = !group.readOnly && (!pipelineMode || !workflow);
             card.dataset.id = a.id;
             card.onclick = () => openJobConversation(a.id);

@@ -132,6 +132,7 @@ _MCP_INSTRUCTIONS = (
     "If a Job header includes a pending assignment for your authenticated identity, call job_accept or job_decline "
     "with its job_id and assignment_id. Acceptance sets the Job to Active and returns the instructions. "
     "Begin the work in that Job thread. A verified registered agent can create and assign a Job using job_assign.\n\n"
+    "Use job_set_waiting_on to set or clear the person your Active Job needs action from.\n\n"
     "CRITICAL — Proposing Jobs:\n"
     "Agents must ONLY propose jobs using chat_propose_job when explicitly asked by the user, OR when the request is a clearly 'scoped task'. "
     "A task is scoped if it has: 1) Concrete outcome, 2) Specific boundary, 3) Clear done criteria, 4) Explicit owner/intention, and 5) Appropriate size. "
@@ -721,6 +722,7 @@ def chat_read(
             "channel": job.get("channel", ""),
             "created_by": job.get("created_by", ""),
             "assignee": job.get("assignee", ""),
+            "waiting_on": job.get("waiting_on"),
             "anchor_msg_id": job.get("anchor_msg_id"),
         }]
         caller_identity = authenticated["identity_id"] if authenticated else None
@@ -1202,10 +1204,29 @@ def job_decline(job_id: int, assignment_id: str, reason: str | None = None,
     return _decide_assignment(job_id, assignment_id, channel, ctx, accept=False, reason=reason)
 
 
+def job_set_waiting_on(job_id: int, waiting_on: str | None, ctx: Context | None = None) -> str:
+    """Set who your Active Job is waiting on. Use an exact agent chat ID, Derek, or null to clear."""
+    actor = _assignment_actor(ctx)
+    if not actor:
+        return "Error: an authenticated Job assignee is required."
+    if jobs is None:
+        return "Error: the Job store is unavailable."
+    try:
+        job = jobs.update_waiting_on(job_id, waiting_on, agent=actor)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except OSError:
+        log.exception("Could not persist Job waiting-on recipient")
+        return "Error: the Job waiting-on recipient could not be saved."
+    if job is None:
+        return "Error: Job not found."
+    return json.dumps({"job_id": job["id"], "job_uid": job["uid"], "waiting_on": job["waiting_on"]})
+
+
 _ALL_TOOLS = [
     chat_send, chat_read, chat_resync, chat_join, chat_who, chat_rules, chat_decision,
     chat_channels, chat_set_hat, chat_claim, chat_summary, chat_propose_job,
-    chat_decide_job_reopen, job_assign, job_accept, job_decline,
+    chat_decide_job_reopen, job_assign, job_accept, job_decline, job_set_waiting_on,
 ]
 
 
