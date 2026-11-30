@@ -36,8 +36,8 @@ def check_rule_roles(page, url):
     page.goto(url)
     page.wait_for_function("ws.readyState === WebSocket.OPEN")
 
-    legacy = {"id": 1, "text": "Legacy rule", "status": "active"}
-    multi = {"id": 2, "text": "Shared rule", "status": "active", "roles": ["Leader", "Reviewer"]}
+    legacy = {"id": 10, "text": "Legacy rule", "status": "active"}
+    multi = {"id": 8, "text": "Shared rule", "status": "active", "roles": ["Leader", "Reviewer"]}
     draft = {"id": 3, "text": "Draft rule", "status": "draft", "roles": ["Builder"]}
     archived = {"id": 4, "text": "Archived rule", "status": "archived", "roles": ["Archivist"]}
     roster("one")
@@ -56,17 +56,20 @@ def check_rule_roles(page, url):
 
     groups(r"All\s*\(1\)", "Archivist", "Builder", r"Leader\s*\(1\)", r"Reviewer\s*\(1\)", "Worker")
     expect(active_count).to_have_text("2 active")
+    legacy_prefix = panel.locator('.rule-card[data-id="10"] .rule-id-prefix')
+    expect(legacy_prefix).to_have_text("1.")
+    expect(legacy_prefix).to_have_attribute("title", "Rule ID #10")
     expect(draft_group).to_have_text("DRAFTS (1)")
     expect(expanded).to_have_count(0)
     expect(panel.locator(".rules-group-items[inert]")).to_have_count(8)
     draft_group.press("Enter")
     expect(expanded).to_have_text("DRAFTS (1)")
-    expect(panel.get_by_text("3: Draft rule", exact=True)).to_be_in_viewport()
-    expect(panel.locator('.rule-card[data-id="3"] .rule-id-prefix')).to_have_text("3:")
+    expect(panel.get_by_text("Draft rule", exact=True)).to_be_in_viewport()
+    expect(panel.locator('.rule-card[data-id="3"] .rule-id-prefix')).to_have_count(0)
     archive_group.click()
     expect(expanded).to_have_text("ARCHIVE (1)")
-    expect(panel.get_by_text("4: Archived rule", exact=True)).to_be_in_viewport()
-    expect(panel.locator('.rule-card[data-id="4"] .rule-id-prefix')).to_have_text("4:")
+    expect(panel.get_by_text("Archived rule", exact=True)).to_be_in_viewport()
+    expect(panel.locator('.rule-card[data-id="4"] .rule-id-prefix')).to_have_count(0)
     expect(draft_group).to_have_attribute("aria-expanded", "false")
     archive_group.click()
     expect(expanded).to_have_count(0)
@@ -81,6 +84,7 @@ def check_rule_roles(page, url):
     send("rule", {**draft, "status": "active"}, action="activate")
     expect(active_count).to_have_text("3 active")
     expect(expanded).to_have_text("DRAFTS")
+    expect(panel.locator('.rule-card[data-id="3"] .rule-id-prefix')).to_have_text("3.")
     assert any(frame.get("type") == "rule_activate" and frame.get("id") == 3 for frame in received)
     send("rule", draft, action="activate")
     expect(active_count).to_have_text("2 active")
@@ -96,12 +100,14 @@ def check_rule_roles(page, url):
     roster("one")
     groups(r"All\s*\(1\)", "Archivist", "Builder", r"Leader\s*\(1\)", r"Reviewer\s*\(1\)")
 
-    copies = panel.locator('.rule-card[data-id="2"]')
+    copies = panel.locator('.rule-card[data-id="8"]')
     expect(copies).to_have_count(2)
     headings.filter(has_text="Reviewer").click()
     expect(expanded).to_contain_text("Reviewer")
-    expect(copies.locator(".rule-id-prefix")).to_have_text(["2:", "2:"])
-    copies.nth(1).get_by_text("2: Shared rule", exact=True).click()
+    expect(copies.locator(".rule-id-prefix")).to_have_text(["2.", "2."])
+    for copy in copies.all():
+        expect(copy.locator(".rule-id-prefix")).to_have_attribute("title", "Rule ID #8")
+    copies.nth(1).get_by_text("2. Shared rule", exact=True).click()
     expect(copies.nth(0).locator(".rule-edit-area")).to_have_count(0)
     editor = copies.nth(1).locator(".rule-edit-area")
     expect(editor).to_be_visible()
@@ -119,12 +125,12 @@ def check_rule_roles(page, url):
     send("status", {"one": {"available": True, "role": "Leader"}})
     editor.get_by_role("button", name="Save", exact=True).click()
     send("rule", {**multi, "text": "Updated rule"}, action="edit")
-    expect(copies.get_by_text("2: Updated rule", exact=True)).to_have_count(2)
-    expect(copies.locator(".rule-id-prefix")).to_have_text(["2:", "2:"])
-    assert any(frame.get("type") == "rule_edit" and frame.get("id") == 2
+    expect(copies.get_by_text("2. Updated rule", exact=True)).to_have_count(2)
+    expect(copies.locator(".rule-id-prefix")).to_have_text(["2.", "2."])
+    assert any(frame.get("type") == "rule_edit" and frame.get("id") == 8
                and frame.get("text") == "Updated rule" for frame in received)
 
-    copies.nth(1).get_by_text("2: Updated rule", exact=True).click()
+    copies.nth(1).get_by_text("2. Updated rule", exact=True).click()
     expect(editor.locator(".rule-edit-field")).to_have_value("Updated rule")
     editor.get_by_role("button", name="Remove Leader").click()
     editor.get_by_role("button", name="Remove Reviewer").click()
@@ -133,7 +139,7 @@ def check_rule_roles(page, url):
     groups(r"All\s*\(2\)", "Archivist", "Builder", "Leader")
     expect(copies).to_have_count(1)
     expect(active_count).to_have_text("2 active")
-    assert any(frame.get("type") == "rule_edit" and frame.get("id") == 2
+    assert any(frame.get("type") == "rule_edit" and frame.get("id") == 8
                and frame.get("roles") == [] for frame in received)
 
     panel.get_by_role("button", name="Add Rule").click()
@@ -189,7 +195,7 @@ def check_saved_roles(page, url):
         role_input.fill(role)
         role_input.press("Enter")
     form.get_by_role("button", name="Activate").click()
-    copies = panel.get_by_text(re.compile(r"^\d+: Persisted role rule$"))
+    copies = panel.get_by_text("1. Persisted role rule", exact=True)
     expect(copies).to_have_count(2)
     page.reload()
     rules_toggle.click()
