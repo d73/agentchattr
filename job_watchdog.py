@@ -179,4 +179,8 @@ class JobWatchdog:
         binding = alert["metadata"]["job_watchdog"]
         job_id = binding["job_id"] if alert["stage"] in ("worker", "reping") else None
         self.agents.trigger_sync(instance["name"], message=f"system: {alert['text']}",
-                                 channel=alert["channel"], job_id=job_id, identity_id=identity)
+                                 channel=alert["channel"], job_id=job_id, identity_id=identity,
+                                 alert_uid=alert["uid"])
+
+    def prune_receipts(self):
+        self.agents.prune_watchdog_receipts(self.jobs.pending_watchdog_wake_uids)

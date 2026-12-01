@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app
+from agents import AgentTrigger, take_trigger
 from job_watchdog import JobWatchdog, interval_seconds
 from jobs import JobStore
 from store import MessageStore
@@ -129,6 +130,39 @@ class JobWatchdogTests(unittest.TestCase):
         self.assertEqual(1, self.messages.count_channel("ops"))
         self.tick(85.1)
         self.assertEqual(2, self.messages.count_channel("ops"))
+
+    def test_wake_retries_once_even_if_consumed_before_job_save_recovers(self):
+        self.registry.is_known_identity.return_value = True
+        self.agents = AgentTrigger(self.registry, self.root)
+        self.open_stores()
+        queue = self.root / "identity_triggers" / "worker-id"
+        queue_file = self.root / "worker_queue.jsonl"
+        save = self.jobs._save_job_update_locked
+
+        def fail_ack(job, changes):
+            state = changes.get("_watchdog") or {}
+            if (job.get("_watchdog") or {}).get("wake") and not state.get("wake"):
+                raise OSError("injected Job save failure after the queue write")
+            return save(job, changes)
+
+        with patch.object(self.jobs, "_save_job_update_locked", side_effect=fail_ack):
+            with self.assertLogs("job_watchdog", "ERROR"):
+                self.tick(15)
+            with self.assertLogs("job_watchdog", "ERROR"):
+                self.tick(16)
+            self.assertEqual(1, len(list(queue.glob("*.json"))))
+            self.assertEqual(self.job_id, take_trigger(queue_file, "worker-id")["job_id"])
+
+        self.agents = AgentTrigger(self.registry, self.root)
+        self.open_stores()
+        self.watchdog.prune_receipts()
+        self.assertEqual(1, len(list(queue.glob("*.delivered"))))
+        self.tick(17)
+        self.assertIsNone(take_trigger(queue_file, "worker-id"))
+        self.assertEqual(set(), self.jobs.pending_watchdog_wake_uids())
+        self.watchdog.prune_receipts()
+        self.assertEqual([], list(queue.iterdir()))
+        self.assertEqual(1, len(self.job_alerts()))
 
     def test_activity_and_handoff_reset_but_system_messages_and_noops_do_not(self):
         self.tick(15)

@@ -731,6 +731,10 @@ def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None, 
         time.sleep(3)
         if time.monotonic() >= next_rotation:
             rotate_data()
+            try:
+                watchdog.prune_receipts()
+            except OSError:
+                log.exception("Could not clean up acknowledged Job watchdog wakes")
             next_rotation = time.monotonic() + CHECK_INTERVAL
         # Recovery flags
         try:

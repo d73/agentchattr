@@ -1091,6 +1091,13 @@ class JobStore:
             del updated["wake"]
             self._save_job_update_locked(job, {"_watchdog": updated})
 
+    def pending_watchdog_wake_uids(self):
+        with self._lock:
+            return {
+                wake["uid"] for job in self._jobs
+                if (wake := (job.get("_watchdog") or {}).get("wake"))
+            }
+
     def watchdog_action(self, job_id, now, operator, action, minutes, reping):
         message = None
         with self._lock:
