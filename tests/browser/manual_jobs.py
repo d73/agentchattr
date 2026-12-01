@@ -223,7 +223,7 @@ def check_watchdog(page, url):
             held_snooze.append(route)
             return None
         if requests[-1]["action"] == "snooze":
-            job["watchdog"] = {"stalled": False, "snoozed_until": 4_102_444_800}
+            job["watchdog"] = {**job["watchdog"], "snoozed_until": 4_102_444_800}
         route.fulfill(json=job)
 
     page.add_init_script("window.__SESSION_TOKEN__ = 'fixture-browser-token'")
@@ -268,15 +268,15 @@ def check_watchdog(page, url):
     thirty_minutes.press("Enter")
     expect(thirty_minutes).to_be_disabled()
     expect(detail.get_by_text("Snoozing watchdog…")).to_be_visible()
-    job["watchdog"] = {"stalled": False, "snoozed_until": 4_102_444_800}
+    job["watchdog"] = {**job["watchdog"], "snoozed_until": 4_102_444_800}
     held_snooze.pop().fulfill(json=job)
     expect(detail.get_by_text("Watchdog snoozed.")).to_be_visible()
-    expect(detail.get_by_text("Stalled", exact=True)).to_be_hidden()
+    expect(detail.get_by_text("Stalled", exact=True)).to_be_visible()
     expect(snooze).to_have_attribute("title", re.compile("snoozed until"))
 
-    job["watchdog"] = {"stalled": True, "snoozed_until": None}
+    job["watchdog"] = {**job["watchdog"], "stalled": False}
     send("job", action="update", data=job)
-    expect(detail.get_by_text("Stalled", exact=True)).to_be_visible()
+    expect(detail.get_by_text("Stalled", exact=True)).to_be_hidden()
     operator.get_by_role("button", name="Re-ping agent").click()
     expect(operator.get_by_role("status")).to_have_text("Agent re-ping sent.")
     operator.get_by_role("button", name="Snooze watchdog").click()
