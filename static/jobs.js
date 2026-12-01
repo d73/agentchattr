@@ -39,6 +39,10 @@ let jobMentionVisible = false;
 let jobMentionIndex = 0;
 let jobMentionStart = -1;
 let jobRecipientOffset = null;
+const pendingWatchdogActions = new Set();
+const dismissedWatchdogAlerts = new Set();
+const jobLinkParam = new URLSearchParams(window.location.search).get('job');
+let linkedJobId = /^\d+$/.test(jobLinkParam ?? '') ? Number(jobLinkParam) : null;
 let _draggedJobId = null;
 let _draggedJobStatus = null;
 let _pendingJobReflowTops = null;
@@ -154,6 +158,10 @@ function jobWaitingOnChip(job) {
     const classes = 'job-assignment job-waiting-on';
     if (human) return `<span class="${classes} job-waiting-on-human">Waiting on: Derek</span>`;
     return jobMentionChip(`Waiting on: ${name}`, `${classes} job-waiting-on-agent`, job.waiting_on);
+}
+
+function jobWatchdogBadge(job) {
+    return job.watchdog?.stalled === true ? '<span class="job-stalled-badge">Stalled</span>' : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -865,6 +873,7 @@ function renderJobsList() {
                     <div class="job-card-header">
                         ${attention ? '<span class="job-attention-dot" title="Needs your attention"></span>' : ''}
                         ${titleHtml}
+                        ${jobWatchdogBadge(a)}
                         <span class="job-stage-badge" data-stage="${group.filter}">${escape(group.label)}</span>
                         ${unreadHtml}
                     </div>
@@ -880,6 +889,7 @@ function renderJobsList() {
                     <div class="job-card-header">
                         <span class="job-status-dot ${a.status}"></span>
                         ${titleHtml}
+                        ${jobWatchdogBadge(a)}
                         <span class="job-msg-count">${msgCount > 0 ? msgCount : ''}</span>
                         ${unreadHtml}
                     </div>
@@ -1187,6 +1197,7 @@ async function openJobConversation(jobId, mentionTarget = '') {
     updateJobToggles(job.status);
     document.getElementById('job-reopen-form').hidden = true;
     updateJobReopenAction(job);
+    updateJobWatchdogHeader(job, true);
 
     // Render unified brief card header
     let briefEl = convView.querySelector('.job-brief-card');
@@ -1820,6 +1831,7 @@ function handleJobEvent(action, data) {
         if (activeJobId === data.id) {
             updateJobToggles(data.status);
             updateJobReopenAction(data);
+            updateJobWatchdogHeader(data);
         }
         if (!Object.prototype.hasOwnProperty.call(jobUnread, data.id)) {
             jobUnread[data.id] = 0;
@@ -2031,6 +2043,151 @@ async function postJobAction(path, body) {
     });
     await window.requireOk(response);
     return response.json();
+}
+
+function updateJobWatchdogHeader(job, reset = false) {
+    const badge = document.getElementById('job-stalled-indicator');
+    const button = document.getElementById('job-watchdog-snooze');
+    const controls = document.getElementById('job-watchdog-controls');
+    badge.hidden = job.watchdog?.stalled !== true;
+    button.hidden = !window.SESSION_TOKEN || !job.watchdog || job.status !== 'done';
+    const until = job.watchdog?.snoozed_until;
+    button.title = until > Date.now() / 1000
+        ? 'Snooze watchdog (snoozed until ' + new Date(until * 1000).toLocaleString() + ')'
+        : 'Snooze watchdog';
+    button.setAttribute('aria-label', button.title);
+    controls.hidden = button.hidden;
+    if (reset || button.hidden) {
+        controls.querySelector('[role="status"]').textContent = '';
+        setWatchdogDurations(button, controls.querySelector('.job-watchdog-durations'), false);
+    }
+}
+
+function setWatchdogDurations(toggle, durations, open) {
+    durations.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+}
+
+function bindWatchdogSnooze(toggle, controls, getTarget) {
+    const durations = controls.querySelector('.job-watchdog-durations');
+    toggle.addEventListener('click', () => {
+        setWatchdogDurations(toggle, durations, durations.hidden);
+        if (!durations.hidden) durations.querySelector('button').focus();
+    });
+    durations.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        setWatchdogDurations(toggle, durations, false);
+        toggle.focus();
+    });
+    for (const button of durations.querySelectorAll('button')) {
+        button.addEventListener('click', async () => {
+            const target = getTarget();
+            const action = { action: 'snooze', minutes: Number(button.dataset.minutes) };
+            const saved = await runWatchdogAction(target, action, controls);
+            if (getTarget()?.uid !== target?.uid) return;
+            if (!controls.isConnected || controls.hidden) return;
+            if (saved) {
+                setWatchdogDurations(toggle, durations, false);
+                toggle.focus();
+            } else {
+                button.focus();
+            }
+        });
+    }
+}
+
+async function runWatchdogAction(target, body, controls) {
+    const feedback = controls.querySelector('[role="status"]');
+    const current = jobsData.find(job => job.id === target?.id);
+    if (!current || current.uid !== target.uid || current.status !== 'done' || !current.watchdog) {
+        feedback.textContent = 'The watchdog is unavailable for this Job.';
+        return false;
+    }
+    if (pendingWatchdogActions.has(current.uid)) {
+        feedback.textContent = 'A watchdog action is already pending for this Job.';
+        return false;
+    }
+    const priorWatchdog = current.watchdog;
+    const buttons = controls.querySelectorAll('button');
+    const report = message => {
+        if (controls.id !== 'job-watchdog-controls' || activeJobId === current.id) feedback.textContent = message;
+    };
+    pendingWatchdogActions.add(current.uid);
+    buttons.forEach(button => { button.disabled = true; });
+    feedback.textContent = body.action === 'snooze' ? 'Snoozing watchdog…' : 'Re-pinging agent…';
+    try {
+        const updated = await postJobAction(`/api/jobs/${current.id}/watchdog/actions`, body);
+        const latest = jobsData.find(job => job.id === current.id);
+        // A newer snapshot or event always takes precedence over the action response.
+        if (latest?.uid === current.uid && latest.watchdog === priorWatchdog && updated.uid === current.uid) {
+            latest.watchdog = updated.watchdog;
+            if (activeJobId === latest.id) updateJobWatchdogHeader(latest);
+            if (_isJobsListVisible()) renderJobsList();
+        }
+        report(body.action === 'snooze' ? 'Watchdog snoozed.' : 'Agent re-ping sent.');
+        return true;
+    } catch (error) {
+        report(error.message);
+        return false;
+    } finally {
+        pendingWatchdogActions.delete(current.uid);
+        buttons.forEach(button => { button.disabled = false; });
+    }
+}
+
+function appendJobWatchdogAlert(el, msg) {
+    const alert = msg.metadata?.job_watchdog;
+    if (!['leader', 'operator'].includes(alert?.stage) || !Number.isSafeInteger(alert.job_id) || alert.job_id < 1
+        || typeof alert.job_uid !== 'string' || !alert.job_uid || alert.job_url !== `/?job=${alert.job_id}`
+        || dismissedWatchdogAlerts.has(msg.id)) return;
+    const target = { id: alert.job_id, uid: alert.job_uid };
+    const controls = document.createElement('div');
+    controls.className = 'job-watchdog-alert';
+    controls.innerHTML = `
+        <a class="job-watchdog-link" href="${alert.job_url}">Open Job #${target.id}</a>
+        ${alert.stage === 'operator' && window.SESSION_TOKEN ? `<div class="job-watchdog-buttons" role="group" aria-label="Watchdog actions">
+            <button class="decision-choice" type="button">Re-ping agent</button>
+            <button class="decision-choice" type="button" aria-expanded="false">Snooze watchdog</button>
+            <button class="decision-choice" type="button">Leave as-is</button>
+        </div>` : ''}
+        <div class="job-watchdog-feedback" role="status"></div>`;
+    const link = controls.querySelector('a');
+    link.addEventListener('click', event => {
+        const job = jobsData.find(row => row.id === target.id);
+        if (job && job.uid !== target.uid) {
+            event.preventDefault();
+            controls.querySelector('[role="status"]').textContent = 'This alert no longer matches the linked Job.';
+        } else if (job && !(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) {
+            event.preventDefault();
+            void openJobFromBreadcrumb(job.id);
+        }
+    });
+    const [reping, snooze, leave] = controls.querySelectorAll('.job-watchdog-buttons button');
+    if (reping) {
+        const durations = document.getElementById('job-watchdog-durations').cloneNode(true);
+        durations.id = `watchdog-alert-durations-${msg.id}`;
+        durations.hidden = true;
+        durations.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        snooze.setAttribute('aria-controls', durations.id);
+        controls.querySelector('[role="status"]').before(durations);
+        bindWatchdogSnooze(snooze, controls, () => target);
+        reping.addEventListener('click', async () => {
+            await runWatchdogAction(target, { action: 'reping' }, controls);
+            if (controls.isConnected) reping.focus();
+        });
+        leave.addEventListener('click', () => {
+            dismissedWatchdogAlerts.add(msg.id);
+            const destination = el.querySelector('.chat-bubble') || el;
+            destination.tabIndex = -1;
+            destination.focus({ preventScroll: true });
+            controls.remove();
+        });
+    }
+    if (el.classList.contains('system-msg')) el.classList.add('job-watchdog-system-message');
+    const text = el.querySelector('.msg-text');
+    if (text) text.after(controls);
+    else el.append(controls);
 }
 
 function closeConvertJobModal() {
@@ -2593,6 +2750,13 @@ Hub.on('jobs', function (event) {
     syncJobUnreadCache();
     updateJobsBadge();
     renderJobsList();
+    const active = jobsData.find(job => job.id === activeJobId);
+    if (active) updateJobWatchdogHeader(active);
+    if (Number.isSafeInteger(linkedJobId) && linkedJobId > 0 && extantIds.has(linkedJobId)) {
+        const id = linkedJobId;
+        linkedJobId = null;
+        void openJobFromBreadcrumb(id);
+    }
     // Unhide breadcrumbs that were hidden because jobsData was empty during replay
     _unhideResolvedBreadcrumbs();
 });
@@ -2610,6 +2774,9 @@ function _jobsInit() {
     setupJobMentions();
     setupJobReopen();
     setupJobScroll();
+    bindWatchdogSnooze(document.getElementById('job-watchdog-snooze'),
+        document.getElementById('job-watchdog-controls'),
+        () => jobsData.find(job => job.id === activeJobId));
 }
 
 // ---------------------------------------------------------------------------
@@ -2622,6 +2789,7 @@ window.jobsBack = jobsBack;
 window.toggleJobStatus = toggleJobStatus;
 window.openJobConversation = openJobConversation;
 window.openJobFromBreadcrumb = openJobFromBreadcrumb;
+window.appendJobWatchdogAlert = appendJobWatchdogAlert;
 window.sendJobMessage = sendJobMessage;
 window.cycleJobReplyTarget = cycleJobReplyTarget;
 window.startDeleteJobMessage = startDeleteJobMessage;

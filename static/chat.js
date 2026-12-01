@@ -1490,6 +1490,8 @@ function appendMessage(msg, options = {}) {
         addCodeCopyButtons(el);
     }
 
+    window.appendJobWatchdogAlert?.(el, msg);
+
     // Hide messages from other channels
     if (msgChannel !== activeChannel) {
         el.style.display = 'none';
