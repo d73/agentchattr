@@ -20,7 +20,7 @@
     </script>
     <link rel="stylesheet" href="/static/style.css?v=282">
     <link rel="stylesheet" href="/static/sessions.css?v=225">
-    <link rel="stylesheet" href="/static/jobs.css?v=240">
+    <link rel="stylesheet" href="/static/jobs.css?v=241">
     <link rel="icon" href="/static/favicon.ico">
 </head>
 <body>
@@ -158,6 +158,8 @@
                             <kbd aria-hidden="true">Esc</kbd>
                         </button>
                         <span class="side-panel-title jobs-conv-title" id="jobs-conv-title" tabindex="-1"></span>
+                        <span class="job-stalled-badge" id="job-stalled-indicator" hidden>Stalled</span>
+                        <button type="button" id="job-watchdog-snooze" class="side-panel-icon" title="Snooze watchdog" aria-label="Snooze watchdog" aria-controls="job-watchdog-durations" aria-expanded="false" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></button>
                         <button type="button" id="job-reopen-button" class="side-panel-icon" title="Request reopen" aria-label="Request reopen" aria-controls="job-reopen-form" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 3 7M3 5v6h6"/></svg></button>
                         <button type="button" class="side-panel-icon side-panel-close" onclick="closeSidePanel('jobs')" title="Close Jobs" aria-label="Close Jobs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
                     </div>
@@ -167,6 +169,14 @@
                             <button class="job-toggle done" data-status="done" onclick="toggleJobStatus('done')" title="Active">ACTIVE</button>
                             <button class="job-toggle archived" data-status="archived" onclick="toggleJobStatus('archived')" title="Closed">CLOSED</button>
                         </div>
+                    </div>
+                    <div id="job-watchdog-controls" hidden>
+                        <div id="job-watchdog-durations" class="job-watchdog-durations" role="group" aria-label="Snooze duration" hidden>
+                            <button type="button" class="decision-choice" data-minutes="15">15 minutes</button>
+                            <button type="button" class="decision-choice" data-minutes="30">30 minutes</button>
+                            <button type="button" class="decision-choice" data-minutes="60">60 minutes</button>
+                        </div>
+                        <div class="job-watchdog-feedback" role="status"></div>
                     </div>
                     <p id="job-reopen-pending" role="status" hidden>Reopen request pending</p>
                     <form id="job-reopen-form" class="job-reopen-form" hidden>
@@ -570,13 +580,13 @@
     <script src="/static/sessions.js?v=224"></script>
     <script src="/static/attachments.js?v=5"></script>
     <script src="/static/action-errors.js?v=1"></script>
-    <script src="/static/jobs.js?v=245"></script>
+    <script src="/static/jobs.js?v=246"></script>
     <script src="/static/channels.js?v=228"></script>
     <script src="/static/rules-panel.js?v=228"></script>
     <script src="/static/mention-alerts.js?v=3"></script>
     <script src="/static/channel-attention.js?v=1"></script>
     <script src="/static/horizontal-reorder.js?v=3"></script>
     <script src="/static/header-toolbar.js?v=1"></script>
-    <script src="/static/chat.js?v=309"></script>
+    <script src="/static/chat.js?v=310"></script>
 </body>
 </html>

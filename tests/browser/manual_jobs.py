@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -187,6 +188,110 @@ def check(page, url, screenshots):
     assert not errors, errors
 
 
+def check_watchdog(page, url):
+    errors, requests, sockets = [], [], []
+    held_snooze = []
+    job = {"id": 7, "uid": "stalled-job", "title": "Review launch behavior",
+           "channel": "general", "status": "done", "messages": [],
+           "watchdog": {"stalled": True, "snoozed_until": None}}
+    binding = {"job_id": job["id"], "job_uid": job["uid"], "job_url": "/?job=7", "stage": "operator"}
+
+    def alert(number, **overrides):
+        return {"id": number, "type": "system", "sender": "system", "channel": "general",
+                "text": "The Job is stalled.", "time": "19:00",
+                "metadata": {"job_watchdog": {**binding, **overrides}}}
+
+    def send(event_type, **data):
+        sockets[-1].send(json.dumps({"type": event_type, **data}))
+
+    def connect(socket):
+        sockets.append(socket)
+        send("jobs", data=[job])
+        send("history", messages=[
+            alert(101), alert(102, stage="leader"), alert(103, job_uid="old-job"),
+            alert(104, job_url="https://example.com"),
+            {**alert(105), "metadata": {}},
+        ])
+        send("history_complete", has_more={})
+
+    def action(route):
+        assert route.request.headers.get("x-session-token") == "fixture-browser-token"
+        requests.append(route.request.post_data_json)
+        if len(requests) == 1:
+            return route.fulfill(status=403, json={"error": "Operator authorization required"})
+        if requests[-1].get("minutes") == 30:
+            held_snooze.append(route)
+            return None
+        if requests[-1]["action"] == "snooze":
+            job["watchdog"] = {"stalled": False, "snoozed_until": 4_102_444_800}
+        route.fulfill(json=job)
+
+    page.add_init_script("window.__SESSION_TOKEN__ = 'fixture-browser-token'")
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    mock_chat_routes(page, connect)
+    page.route("**/api/jobs/7/watchdog/actions", action)
+    page.route("**/api/sessions/active", lambda route: route.fulfill(
+        body="null", content_type="application/json",
+    ))
+    page.goto(f"{url}?job=7")
+    detail = page.locator("#jobs-conversation-view")
+    expect(detail.get_by_text(job["title"])).to_be_visible()
+    expect(detail.get_by_text("Stalled", exact=True)).to_be_visible()
+    detail.get_by_role("button", name="Back to Jobs").click()
+    card = page.locator('.job-card[data-id="7"]')
+    expect(card.get_by_text("Stalled", exact=True)).to_be_visible()
+
+    operator = page.locator("#message-101")
+    leader = page.locator("#message-102")
+    expect(leader.get_by_role("link", name="Open Job #7")).to_be_visible()
+    expect(leader.get_by_role("button", name="Re-ping agent")).to_have_count(0)
+    for number in (104, 105):
+        expect(page.locator(f"#message-{number} .job-watchdog-alert")).to_have_count(0)
+    stale = page.locator("#message-103")
+    stale.get_by_role("button", name="Re-ping agent").click()
+    expect(stale.get_by_role("status")).to_have_text("The watchdog is unavailable for this Job.")
+    assert requests == []
+
+    operator.get_by_role("link", name="Open Job #7").click()
+    expect(detail.get_by_text(job["title"])).to_be_visible()
+    snooze = detail.get_by_role("button", name="Snooze watchdog")
+    snooze.press("Enter")
+    duration = detail.get_by_role("button", name="15 minutes")
+    expect(duration).to_be_focused()
+    duration.press("Escape")
+    expect(snooze).to_be_focused()
+    snooze.press("Enter")
+    duration.press("Enter")
+    expect(detail.get_by_role("status").filter(has_text="Operator authorization required")).to_be_visible()
+    expect(duration).to_be_focused()
+    thirty_minutes = detail.get_by_role("button", name="30 minutes")
+    thirty_minutes.press("Enter")
+    expect(thirty_minutes).to_be_disabled()
+    expect(detail.get_by_text("Snoozing watchdog…")).to_be_visible()
+    job["watchdog"] = {"stalled": False, "snoozed_until": 4_102_444_800}
+    held_snooze.pop().fulfill(json=job)
+    expect(detail.get_by_text("Watchdog snoozed.")).to_be_visible()
+    expect(detail.get_by_text("Stalled", exact=True)).to_be_hidden()
+    expect(snooze).to_have_attribute("title", re.compile("snoozed until"))
+
+    job["watchdog"] = {"stalled": True, "snoozed_until": None}
+    send("job", action="update", data=job)
+    expect(detail.get_by_text("Stalled", exact=True)).to_be_visible()
+    operator.get_by_role("button", name="Re-ping agent").click()
+    expect(operator.get_by_role("status")).to_have_text("Agent re-ping sent.")
+    operator.get_by_role("button", name="Snooze watchdog").click()
+    operator.get_by_role("button", name="60 minutes").click()
+    expect(operator.get_by_role("status")).to_have_text("Watchdog snoozed.")
+    operator.get_by_role("button", name="Leave as-is").click()
+    expect(operator.locator(".job-watchdog-alert")).to_have_count(0)
+    expect(operator.get_by_text("The Job is stalled.")).to_be_visible()
+    assert requests == [
+        {"action": "snooze", "minutes": 15}, {"action": "snooze", "minutes": 30},
+        {"action": "reping"}, {"action": "snooze", "minutes": 60},
+    ]
+    assert not errors, errors
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--screenshots", type=Path)
@@ -202,13 +307,18 @@ def main():
             browser = playwright.chromium.launch(headless=True, executable_path=os.environ.get("AGENTCHATTR_TEST_BROWSER"))
             page = browser.new_page(viewport={"width": 1280, "height": 900})
             page.set_default_timeout(8000)
-            check(page, f"http://127.0.0.1:{server.server_port}/static/index.html", args.screenshots)
+            url = f"http://127.0.0.1:{server.server_port}/static/index.html"
+            check(page, url, args.screenshots)
+            page.close()
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.set_default_timeout(8000)
+            check_watchdog(page, url)
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
-    print("PASS: manual proposal acceptance, Job mention request, and reopen decision")
+    print("PASS: manual proposal acceptance, Job mention request, reopen decision, and watchdog controls")
 
 
 if __name__ == "__main__":
