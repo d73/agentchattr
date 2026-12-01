@@ -958,9 +958,15 @@ def _get_online() -> list[str]:
 
 
 def is_online(name: str) -> bool:
+    return presence_state(name) is True
+
+
+def presence_state(name: str) -> bool | None:
+    """Distinguish an expired presence observation from a missing one."""
     now = time.monotonic()
     with _presence_lock:
-        return name in _presence and now - _presence.get(name, 0) < PRESENCE_TIMEOUT
+        observed = _presence.get(name)
+    return None if observed is None else now - observed < PRESENCE_TIMEOUT
 
 
 def set_active(name: str, active: bool):

@@ -1,5 +1,6 @@
 """Agent trigger — writes to queue files picked up by visible worker terminals."""
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -16,6 +17,11 @@ from role_labels import mention_role
 log = logging.getLogger(__name__)
 PROPOSAL_WRITER_BASES = ("antigravity", "claude", "codex")
 PROPOSAL_DISPATCH_GRACE_SECONDS = 10
+WATCHDOG_WAKE_PREFIX = "watchdog-"
+
+
+def _watchdog_wake_name(alert_uid: str) -> str:
+    return WATCHDOG_WAKE_PREFIX + hashlib.sha256(alert_uid.encode()).hexdigest()
 
 
 def _wake_key(payload: str, default_kind: str) -> tuple | None:
@@ -36,6 +42,10 @@ def _take_spooled_trigger(queue: Path, default_kind: str | None = None) -> str |
     for path in paths:
         try:
             payload = path.read_text(encoding="utf-8")
+            if path.name.startswith(WATCHDOG_WAKE_PREFIX):
+                # Retain the claim until the Job records that its wake was queued.
+                path.rename(path.with_suffix(".delivered"))
+                return payload
             path.unlink()
         except FileNotFoundError:
             continue
@@ -43,6 +53,8 @@ def _take_spooled_trigger(queue: Path, default_kind: str | None = None) -> str |
         if key is not None:
             entry = json.loads(payload)
             for other in paths:
+                if other.name.startswith(WATCHDOG_WAKE_PREFIX):
+                    continue
                 try:
                     other_payload = other.read_text(encoding="utf-8")
                     if _wake_key(other_payload, default_kind) == key:
@@ -107,9 +119,14 @@ def take_trigger(queue_file: Path, identity_id: str = "") -> dict | None:
     return None
 
 
-def _spool_trigger(queue: Path, entry: dict) -> None:
+def _spool_trigger(queue: Path, entry: dict, *, alert_uid: str | None = None) -> None:
     queue.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(queue / f"{time.time_ns():020d}-{uuid.uuid4().hex}.json", json.dumps(entry))
+    name = _watchdog_wake_name(alert_uid) if alert_uid else f"{time.time_ns():020d}-{uuid.uuid4().hex}"
+    path = queue / (name + ".json")
+    # The consumer can only move the file from pending to delivered.
+    if alert_uid and (path.exists() or path.with_suffix(".delivered").exists()):
+        return
+    atomic_write_text(path, json.dumps(entry))
 
 
 def _is_trigger_directory(path: Path) -> bool:
@@ -134,6 +151,22 @@ class AgentTrigger:
         self._job_invitation_lock = threading.Lock()
         self._job_invitation_wakes: set[str] = set()
         self._identity_trigger_lock = threading.Lock()
+
+    def prune_watchdog_receipts(self, pending_alert_uids):
+        """Delete consumed wake receipts after the Jobs server no longer needs them."""
+        root = self._data_dir / "identity_triggers"
+        if not _is_trigger_directory(root):
+            return
+        # List receipts before reading Jobs. A receipt created after this scan is
+        # reconsidered on the next pass, with the corresponding Job state.
+        receipts = [path for queue in root.iterdir() if _is_trigger_directory(queue)
+                    for path in queue.glob(f"{WATCHDOG_WAKE_PREFIX}*.delivered")]
+        if not receipts:
+            return
+        pending = {_watchdog_wake_name(uid) for uid in pending_alert_uids()}
+        for path in receipts:
+            if path.stem not in pending:
+                path.unlink(missing_ok=True)
 
     def prune_identity_triggers(self, retired_ids: set[str] | None = None):
         """Remove stale registration queues and report dropped triggers by count."""
@@ -294,7 +327,7 @@ class AgentTrigger:
 
     def trigger_sync(self, agent_name: str, message: str = "", channel: str = "general",
                      job_id: int | None = None, *, identity_id: str | None = None,
-                     mention_id: int | None = None, **kwargs):
+                     mention_id: int | None = None, alert_uid: str | None = None, **kwargs):
         """Publish a complete wake for the addressed registration."""
         if identity_id is None and self._registry:
             instance = self._registry.get_instance(agent_name)
@@ -323,7 +356,10 @@ class AgentTrigger:
             with self._identity_trigger_lock:
                 if not self._registry.is_known_identity(identity_id):
                     return
-                _spool_trigger(queue, entry)
+                if alert_uid is None:
+                    _spool_trigger(queue, entry)
+                else:
+                    _spool_trigger(queue, entry, alert_uid=alert_uid)
         else:
             _spool_trigger(queue, entry)
         if tracked:

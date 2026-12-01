@@ -25,6 +25,7 @@ from store import MessageStore
 from rules import RuleStore
 from summaries import SummaryStore
 from jobs import JobStore, normalize_waiting_on
+from job_watchdog import JobWatchdog, WatchdogConflict, interval_seconds
 from job_reopen import ReopenConflict
 from schedules import ScheduleStore, parse_schedule_spec
 from router import Router
@@ -56,6 +57,7 @@ store: MessageStore | None = None
 rules: RuleStore | None = None
 summaries: SummaryStore | None = None
 jobs: JobStore | None = None
+job_watchdog: JobWatchdog | None = None
 schedules: ScheduleStore | None = None
 router: Router | None = None
 agents: AgentTrigger | None = None
@@ -601,6 +603,8 @@ def _install_security_middleware(token: str, cfg: dict):
 
 def configure(cfg: dict, session_token: str = ""):
     global store, rules, summaries, jobs, schedules, router, agents, registry, session_store, session_engine, config
+    global job_watchdog
+    watchdog_interval = interval_seconds(cfg)
     config = cfg
     approvals = cfg.get("job_approvals", {})
     obsolete = [key for key in ("claude_identity_id", "agy_identity_id") if key in approvals]
@@ -691,17 +695,28 @@ def configure(cfg: dict, session_token: str = ""):
 
     _load_settings()
     _load_hats()
+    from mcp_bridge import presence_state
+    job_watchdog = JobWatchdog(jobs, store, registry, agents, _watchdog_operator,
+                               watchdog_interval, presence_state)
 
     # Apply saved loop guard setting
     if "max_agent_hops" in room_settings:
         router.max_hops = room_settings["max_agent_hops"]
 
     idle = idle_shutdown.from_config(cfg)
-    threading.Thread(target=_background_checks, args=(data_path, idle, rotate_data), daemon=True).start()
+    threading.Thread(target=_background_checks, args=(data_path, idle, rotate_data, job_watchdog), daemon=True).start()
     threading.Thread(target=_schedule_runner, daemon=True).start()
 
 
-def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None, rotate_data) -> None:
+def _watchdog_operator():
+    username = room_settings.get("username", "user")
+    username = username.strip() if isinstance(username, str) else ""
+    # Browser mention notifications match the room username. Operator authentication
+    # below still uses the configured approval identity and session credentials.
+    return username or "user"
+
+
+def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None, rotate_data, watchdog) -> None:
     """Watch wrapper recovery, agent presence, and idle shutdown."""
     import mcp_bridge
 
@@ -716,6 +731,10 @@ def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None, 
         time.sleep(3)
         if time.monotonic() >= next_rotation:
             rotate_data()
+            try:
+                watchdog.prune_receipts()
+            except OSError:
+                log.exception("Could not clean up acknowledged Job watchdog wakes")
             next_rotation = time.monotonic() + CHECK_INTERVAL
         # Recovery flags
         try:
@@ -843,6 +862,10 @@ def _background_checks(data_dir: Path, idle: idle_shutdown.IdleShutdown | None, 
             log.exception("Could not dispatch pending proposal requests")
 
         agents.dispatch_job_invitations(jobs)
+        try:
+            watchdog.tick(_posted_leave)
+        except Exception:
+            log.exception("Active Job watchdog check failed")
 
 
 def _schedule_runner() -> None:
@@ -2771,6 +2794,29 @@ async def update_job(job_id: int, request: Request):
         result = jobs.update_waiting_on(job_id, waiting_on)
     if result is None:
         return _missing_job(job_id, "not found or invalid")
+    return result
+
+
+@app.post("/api/jobs/{job_id}/watchdog/actions")
+async def apply_job_watchdog_action(job_id: int, request: Request):
+    actor = verify_operator(request, config, session_token, room_username=room_settings.get("username", "user"))
+    if actor is None:
+        return JSONResponse({"error": "Local browser session required"}, status_code=403)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "Expected a watchdog action object"}, status_code=400)
+    if not isinstance(body, dict) or body.get("action") not in ("snooze", "reping"):
+        return JSONResponse({"error": "Invalid watchdog action"}, status_code=400)
+    action, minutes = body["action"], body.get("minutes")
+    if action == "snooze" and (type(minutes) is not int or minutes not in (15, 30, 60)):
+        return JSONResponse({"error": "Snooze duration must be 15, 30, or 60 minutes"}, status_code=400)
+    try:
+        result = job_watchdog.action(job_id, action, minutes)
+    except WatchdogConflict as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    if result is None:
+        return _missing_job(job_id)
     return result
 
 
