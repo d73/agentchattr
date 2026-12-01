@@ -18,6 +18,7 @@ from attachment_storage import upload_references
 from job_lifecycle import ACTIVE, AGENT_CLOSE_KINDS, CLOSED, LEGACY_STATUS, TODO, core_status
 from job_lifecycle import new_lifecycle, next_lifecycle, read_lifecycle, validate_lifecycle
 from job_reopen import ReopenConflict, create_request, record_decision
+from job_watchdog import WatchdogConflict, eligible, public_state, reset_state
 from rotation import (
     ARCHIVE_READ_ERRORS, DAY, JOB_ARCHIVE_NAME, archive_entries, archive_records,
     archived_attachment_messages, archived_id, check_archive_unchanged, eligible_job_archives,
@@ -338,6 +339,7 @@ class JobStore:
     def _snapshot(job):
         public = {key: value for key, value in job.items() if key in _PUBLIC_JOB_FIELDS}
         public.setdefault("waiting_on", None)
+        public["watchdog"] = public_state(job, time.time())
         public["lifecycle"] = deepcopy(job["lifecycle"])
         if "lifecycle_events" in job:
             public["lifecycle_events"] = deepcopy(job["lifecycle_events"])
@@ -633,6 +635,10 @@ class JobStore:
 
     def _save_job_update_locked(self, job, changes):
         previous = dict(job)
+        if ("updated_at" in changes and "_watchdog" not in changes
+                and job["lifecycle"]["core_id"] == ACTIVE and not job.get("_watchdog")):
+            # Preserve the fallback clock for legacy Jobs before an unrelated edit.
+            changes = {"_watchdog": reset_state(job, job["updated_at"]), **changes}
         job.update(changes)
         try:
             self._save()
@@ -831,6 +837,7 @@ class JobStore:
                                          decline_reason="Job status changed using manual controls")
         changes.update(status=status, lifecycle=deepcopy(updated), updated_at=now,
                        lifecycle_events=[*job.get("lifecycle_events", []), record])
+        changes["_watchdog"] = reset_state(job, now) if updated["core_id"] == ACTIVE else None
         self._save_job_update_locked(job, changes)
         return self._snapshot(job)
 
@@ -920,9 +927,7 @@ class JobStore:
         with self._lock:
             for a in self._jobs:
                 if a["id"] == job_id:
-                    a["title"] = title.strip()[:120]
-                    a["updated_at"] = time.time()
-                    self._save()
+                    self._save_job_update_locked(a, {"title": title.strip()[:120], "updated_at": time.time()})
                     result = self._snapshot(a)
                     break
             else:
@@ -935,7 +940,11 @@ class JobStore:
             for a in self._jobs:
                 if a["id"] == job_id:
                     changes = {"assignee": assignee.strip(), "updated_at": time.time()}
-                    if changes["assignee"] != a["assignee"] and self._assignment_is_pending(a):
+                    if changes["assignee"] == a["assignee"]:
+                        return self._snapshot(a)
+                    if a["lifecycle"]["core_id"] == ACTIVE:
+                        changes["_watchdog"] = reset_state(a, changes["updated_at"])
+                    if self._assignment_is_pending(a):
                         changes["assignment"] = dict(a["assignment"], state="declined", invalidated=True,
                                                      decline_reason="Assignee changed using manual controls")
                     self._save_job_update_locked(a, changes)
@@ -967,6 +976,8 @@ class JobStore:
                 return self._snapshot(job)
             now = time.time()
             changes = {"waiting_on": waiting_on, "updated_at": now}
+            if job["lifecycle"]["core_id"] == ACTIVE:
+                changes["_watchdog"] = reset_state(job, now)
             if agent is not None:
                 role = "assignee" if assigned else "assigning_leader"
                 changes["waiting_on_events"] = _waiting_on_history(job, waiting_on, agent, role, now)
@@ -1007,22 +1018,108 @@ class JobStore:
                         msg["recipient_identity"] = recipient_identity
                         if recipient:
                             msg["recipient"] = recipient
-                    a["messages"].append(msg)
-                    old_updated_at = a["updated_at"]
-                    a["updated_at"] = time.time()
-                    try:
-                        self._save()
-                    except OSError:
-                        a["messages"].pop()
-                        a["updated_at"] = old_updated_at
-                        raise
+                    now = time.time()
+                    changes = {"messages": [*a["messages"], msg], "updated_at": now}
+                    reset = (a["lifecycle"]["core_id"] == ACTIVE and sender != "system"
+                             and msg_type not in ("system", "join", "leave", "heartbeat"))
+                    was_stalled = reset and public_state(a, now)["stalled"]
+                    if reset:
+                        changes["_watchdog"] = reset_state(a, now)
+                    self._save_job_update_locked(a, changes)
+                    if was_stalled:
+                        updated = self._snapshot(a)
                     result_msg = dict(msg)
                     result_msg["job_id"] = job_id
                     break
             else:
                 return None
         self._fire("message", {"job_id": job_id, "message": result_msg})
+        if was_stalled:
+            self._fire("update", updated)
         return result_msg
+
+    def tick_watchdog(self, job_id, now, operator, plan, publish):
+        """Advance one stage while serialized with edits to the Job."""
+        message = None
+        alert = None
+        with self._lock:
+            job = next((item for item in self._jobs if item["id"] == job_id), None)
+            if job is None or not eligible(job, operator):
+                return False
+            state = job.get("_watchdog") or reset_state(job, job["updated_at"])
+            snooze = state.get("snoozed_until")
+            if snooze is not None and now < snooze:
+                return False
+            alert = state.get("pending") or plan(self._snapshot(job), state)
+            if alert is None and snooze is None:
+                return False
+            updated = dict(state)
+            updated.pop("snoozed_until", None)
+            if alert is not None:
+                if alert["stage"] == "worker":
+                    message = self._watchdog_job_message_locked(job, alert, now)
+                else:
+                    # Commit the decision before touching the separately persisted channel log.
+                    if not state.get("pending"):
+                        self._save_job_update_locked(job, {"_watchdog": dict(state, pending=alert)})
+                    publish(dict(alert, channel=job["channel"]))
+                    updated.pop("pending", None)
+                if alert["identity"]:
+                    updated["wake"] = alert
+                updated.update(stage=alert["stage"], sent_at=now)
+            changes = {"_watchdog": updated}
+            if message is not None:
+                changes["messages"] = [*job["messages"], message]
+            self._save_job_update_locked(job, changes)
+            result = self._snapshot(job)
+        if message is not None:
+            self._fire("message", {"job_id": job_id, "message": dict(message, job_id=job_id)})
+        self._fire("update", result)
+        return alert is not None
+
+    def deliver_watchdog_wake(self, job_id, operator, wake):
+        with self._lock:
+            job = next((item for item in self._jobs if item["id"] == job_id), None)
+            if job is None or not eligible(job, operator):
+                return
+            state = job.get("_watchdog") or {}
+            alert = state.get("wake")
+            if alert is None:
+                return
+            wake(dict(alert, channel=job["channel"]))
+            updated = dict(state)
+            del updated["wake"]
+            self._save_job_update_locked(job, {"_watchdog": updated})
+
+    def watchdog_action(self, job_id, now, operator, action, minutes, reping):
+        message = None
+        with self._lock:
+            job = next((item for item in self._jobs if item["id"] == job_id), None)
+            if job is None:
+                return None
+            if not eligible(job, operator):
+                raise WatchdogConflict("Watchdog actions require an Active Job that is not waiting on the operator.")
+            state = job.get("_watchdog") or reset_state(job, job["updated_at"])
+            if action == "snooze":
+                self._save_job_update_locked(job, {"_watchdog": dict(state, snoozed_until=now + 60 * minutes)})
+            else:
+                alert = reping(self._snapshot(job))
+                message = self._watchdog_job_message_locked(job, alert, now)
+                changes = {"_watchdog": dict(state, wake=alert), "messages": [*job["messages"], message]}
+                self._save_job_update_locked(job, changes)
+            result = self._snapshot(job)
+        if message is not None:
+            self._fire("message", {"job_id": job_id, "message": dict(message, job_id=job_id)})
+        self._fire("update", result)
+        return result
+
+    def _watchdog_job_message_locked(self, job, alert, now):
+        message = self._new_message(len(job["messages"]), "system", alert["text"],
+                                    uid=alert["uid"], timestamp=now)
+        message.update(type="system", metadata=alert["metadata"])
+        if alert["identity"]:
+            message.update(recipient=alert["target"], recipient_identity=alert["identity"])
+        return message
 
     def channel_activity(self) -> dict[str, float]:
         """Epoch timestamp of the newest real reply in each channel's job threads.

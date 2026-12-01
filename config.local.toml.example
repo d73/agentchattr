@@ -15,6 +15,10 @@
 # [rotation]
 # job_zip_retention_days = 30
 
+# Minutes per automatic Active Job watchdog stage.
+# [job_watchdog]
+# interval_minutes = 15
+
 # --- Example: Qwen via llama-server ---
 # [agents.qwen]
 # type = "api"                              # required — marks this as an API agent

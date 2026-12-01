@@ -10,6 +10,9 @@ data_dir = "./data"
 auto_shutdown = true
 idle_shutdown_seconds = 30
 
+[job_watchdog]
+interval_minutes = 15
+
 # Optional operational retention overrides. Defaults are defined in rotation.py.
 [rotation]
 # max_bytes = 10485760
